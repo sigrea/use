@@ -137,11 +137,10 @@ type NonFunctionValue<T> = Exclude<T, FunctionValue>;
 type WrappedValue<T> = Signal<T> | ReadonlySignal<T> | Computed<T>;
 type MaybeValueArg<T> = [Extract<T, FunctionValue>] extends [never]
 	? MaybeValue<T>
-	:
-			| WrappedValue<T>
-			| ([NonFunctionValue<T>] extends [never]
-					? never
-					: NonFunctionValue<T> | WrappedValue<NonFunctionValue<T>>);
+	: | WrappedValue<T>
+		| ([NonFunctionValue<T>] extends [never]
+				? never
+				: NonFunctionValue<T> | WrappedValue<NonFunctionValue<T>>);
 
 export type MaybeValueArgs<TArgs extends readonly unknown[]> = {
 	[K in keyof TArgs]: MaybeValueArg<TArgs[K]>;
@@ -2899,9 +2898,8 @@ type SyncSignalRequiredTransformKey<
 	R,
 	D extends SyncSignalDirection,
 > = D extends "both"
-	?
-			| (IsAssignable<L, R> extends true ? never : "ltr")
-			| (IsAssignable<R, L> extends true ? never : "rtl")
+	? | (IsAssignable<L, R> extends true ? never : "ltr")
+		| (IsAssignable<R, L> extends true ? never : "rtl")
 	: D extends "ltr"
 		? IsAssignable<L, R> extends true
 			? never
