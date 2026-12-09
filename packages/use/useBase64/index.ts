@@ -209,7 +209,7 @@ async function imageToDataUrl(
 	}
 
 	const clone = image.cloneNode(false) as HTMLImageElement;
-	clone.crossOrigin = "Anonymous";
+	clone.crossOrigin = "anonymous";
 	await imageLoaded(clone);
 
 	const canvas = documentTarget.createElement("canvas") as HTMLCanvasElement;
