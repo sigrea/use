@@ -245,7 +245,7 @@ describe("useBase64", () => {
 
 		await waitForCurrentPromise(result);
 
-		expect(clone.crossOrigin).toBe("Anonymous");
+		expect(clone.crossOrigin).toBe("anonymous");
 		expect(drawImage).toHaveBeenCalledWith(clone, 0, 0, 2, 4);
 		expect(result.base64.value).toBe("data:image/webp;base64,image");
 	});
