@@ -1,6 +1,19 @@
 # Changelog
 
 
+## v0.2.2
+
+[compare changes](https://github.com/sigrea/use/compare/v0.2.1...v0.2.2)
+
+### 🩹 Fixes
+
+- Resolve CommonJS types when requiring `@sigrea/use` from TypeScript with `module: node16`.
+- Use the standard `anonymous` CORS value when `useBase64` clones an image.
+
+### ❤️ Contributors
+
+- Aose ([@aose-yuu](https://github.com/aose-yuu))
+
 ## v0.2.1
 
 [compare changes](https://github.com/sigrea/use/compare/v0.2.0...v0.2.1)
