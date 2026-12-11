@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { createScope, disposeScope, runWithScope, signal } from "@sigrea/core";
 import { describe, expect, it } from "vite-plus/test";
 
