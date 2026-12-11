@@ -80,6 +80,7 @@ describe("useCssVar", () => {
 
 	it("reads an existing CSS variable from computed style", () => {
 		const element = document.createElement("div");
+		document.body.append(element);
 		element.style.setProperty("--color", "red");
 		const variable = useCssVar("--color", element, {
 			initialValue: "blue",
@@ -166,6 +167,7 @@ describe("useCssVar", () => {
 
 	it("moves the value when the CSS variable name changes", () => {
 		const element = document.createElement("div");
+		document.body.append(element);
 		element.style.setProperty("--color-one", "blue");
 		const property = signal<string | null>("--color");
 		const variable = useCssVar(property, element, {
@@ -192,6 +194,7 @@ describe("useCssVar", () => {
 
 	it("uses the configured window for computed styles", () => {
 		const element = document.createElement("div");
+		document.body.append(element);
 		element.style.setProperty("--color", "red");
 		const fakeWindow = new FakeWindow();
 		const variable = useCssVar("--color", element, {

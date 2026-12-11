@@ -297,6 +297,7 @@ describe("usePointerSwipe", () => {
 	it("handles event options", () => {
 		const parent = document.createElement("div");
 		const propagated = vi.fn();
+		document.body.append(parent);
 		parent.appendChild(element);
 		parent.addEventListener("pointerdown", propagated);
 		const swipe = usePointerSwipe(element, {
@@ -360,6 +361,7 @@ describe("usePointerSwipe", () => {
 	it("resets an active swipe when the target changes", () => {
 		const first = document.createElement("div");
 		const second = document.createElement("div");
+		document.body.append(first, second);
 		const target = signal<HTMLElement | null>(first);
 		const onSwipe = vi.fn();
 		const releasePointerCapture = vi.fn();
