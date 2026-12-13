@@ -106,16 +106,8 @@ entry point or test setup before creating scoped utilities.
 
 This package supports Node.js 24 or later.
 
-Install [Vite+](https://viteplus.dev/guide/), then run:
-
-```sh
-vp env install
-vp install --frozen-lockfile
-vp run cicheck
-```
-
 See [CONTRIBUTING.md](https://github.com/sigrea/use/blob/main/CONTRIBUTING.md)
-for individual commands and the release workflow.
+for development and release commands.
 
 ## License
 
