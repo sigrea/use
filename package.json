@@ -44,7 +44,7 @@
 	},
 	"scripts": {
 		"prepack": "vp pack",
-		"cicheck": "vp check && vp test run --allowOnly=false && node scripts/check-package.js"
+		"cicheck": "node scripts/release.js --check && vp check && vp test run --allowOnly=false && node scripts/check-package.js"
 	},
 	"devDependencies": {
 		"@arethetypeswrong/core": "^0.18.5",
