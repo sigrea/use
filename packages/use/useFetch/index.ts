@@ -1,14 +1,19 @@
-import { computed, readonly, signal, watch } from "@sigrea/core";
+import {
+	computed,
+	getCurrentScope,
+	onMount,
+	readonly,
+	signal,
+	watch,
+} from "@sigrea/core";
 
 import { defaultWindow, resolveTarget, resolveValue } from "../../shared";
 import { createEventHook } from "../createEventHook";
 import { tryOnScopeDispose } from "../tryOnScopeDispose";
 import type {
-	AfterFetchContext,
 	BeforeFetchContext,
 	MaybeTarget,
 	MaybeValue,
-	OnFetchErrorContext,
 	UseFetchDataType,
 	UseFetchFetch,
 	UseFetchMethod,
@@ -26,10 +31,32 @@ interface FetchConfig {
 	type: UseFetchDataType;
 }
 
+interface RequestState {
+	phase: "idle" | "fetching" | "finished";
+	aborted: boolean;
+	statusCode: number | null;
+	response: Response | null;
+	error: unknown;
+	data: unknown;
+}
+
+interface Execution {
+	automatic: boolean;
+	controller?: AbortController;
+	detachAbort?: () => void;
+	timer?: ReturnType<typeof setTimeout>;
+}
+
+type FetchOutcome = { response: Response } | { error: unknown };
+
 const payloadTypeMapping: Record<string, string> = {
 	json: "application/json",
 	text: "text/plain",
 };
+
+function reportCallbackError(error: unknown): void {
+	console.error("useFetch callback failed", error);
+}
 
 const useFetchOptionKeys = new Set([
 	"afterFetch",
@@ -113,15 +140,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 	const prototype = Object.getPrototypeOf(value);
 	return prototype === Object.prototype || prototype === null;
-}
-
-function isAbortError(error: unknown): boolean {
-	return (
-		typeof error === "object" &&
-		error !== null &&
-		"name" in error &&
-		error.name === "AbortError"
-	);
 }
 
 function createResponseError(response: Response): Error {
@@ -221,14 +239,6 @@ function bindAbortSignal(
 	};
 }
 
-function isCurrentExecution(
-	currentExecute: number,
-	executeCounter: number,
-	stopped: boolean,
-): boolean {
-	return currentExecute === executeCounter && !stopped;
-}
-
 /**
  * Reactive fetch request controls.
  */
@@ -307,97 +317,136 @@ export function useFetch<
 		type: "text",
 	};
 	const resolveInitialData = () => resolveValue(initialData) ?? null;
-	const isFinished = signal(false);
-	const isFetching = signal(false);
-	const aborted = signal(false);
-	const statusCode = signal<number | null>(null);
-	const response = signal<Response | null>(null);
-	const error = signal<unknown | null>(null);
-	const data = signal<unknown | null>(resolveInitialData());
-	const responseEvent = createEventHook<Response>();
-	const errorEvent = createEventHook<unknown>();
-	const finallyEvent = createEventHook<void>();
+
+	const state = signal<RequestState>({
+		phase: "idle",
+		aborted: false,
+		statusCode: null,
+		response: null,
+		error: null,
+		data: resolveInitialData(),
+	});
+	const isFinished = computed(() => state.value.phase === "finished");
+	const isFetching = computed(() => state.value.phase === "fetching");
 	const canAbort = computed(
 		() => typeof AbortController === "function" && isFetching.value,
 	);
-	let controller: AbortController | undefined;
-	let clearExternalAbort = () => {};
-	let timeoutId: ReturnType<typeof setTimeout> | undefined;
-	let executeCounter = 0;
-	let stopped = false;
+	const responseEvent = createEventHook<Response>();
+	const errorEvent = createEventHook<unknown>();
+	const finallyEvent = createEventHook<void>();
+	const baseShell = {} as UseFetchReturnBase<unknown>;
+	const shell = Object.create(baseShell) as UseFetchReturn<unknown>;
 
-	const clearTimeoutId = () => {
-		if (timeoutId !== undefined) {
-			clearTimeout(timeoutId);
-			timeoutId = undefined;
+	let active: Execution | undefined;
+	let queued: { immediate: boolean } | undefined;
+	let shouldRefetch = false;
+	let stopped = false;
+	const waiters = new Set<(result: UseFetchReturnBase<unknown>) => void>();
+	const finish = (aborted = state.peek().aborted) => {
+		for (const resolve of waiters) {
+			resolve(baseShell);
 		}
+		waiters.clear();
+		state.value = { ...state.peek(), phase: "finished", aborted };
 	};
-	const loading = (value: boolean) => {
-		isFetching.value = value;
-		isFinished.value = !value;
+
+	const clearTimer = (run: Execution) => {
+		clearTimeout(run.timer);
+		run.timer = undefined;
 	};
-	const abort = (reason?: unknown) => {
-		if (controller === undefined || controller.signal.aborted) {
+	const release = (run: Execution) => {
+		clearTimer(run);
+		run.detachAbort?.();
+		run.detachAbort = undefined;
+	};
+	const cancel = () => {
+		const run = active;
+		if (run === undefined) {
 			return;
 		}
-
-		controller.abort(reason);
-		aborted.value = true;
-	};
-	const resetController = (baseSignal: AbortSignal | null | undefined) => {
-		clearExternalAbort();
-		controller = undefined;
-
-		if (typeof AbortController !== "function") {
-			return baseSignal;
+		active = undefined;
+		release(run);
+		run.controller?.abort();
+		if (active === undefined) {
+			finish(run.controller?.signal.aborted);
 		}
-
-		controller = new AbortController();
-		controller.signal.addEventListener(
-			"abort",
-			() => {
-				aborted.value = true;
-			},
-			{ once: true },
-		);
-		clearExternalAbort = bindAbortSignal(baseSignal, controller);
-		aborted.value = controller.signal.aborted;
-
-		return controller.signal;
 	};
-	const execute = async (throwOnFailed = false): Promise<Response | null> => {
+	const abort = (reason?: unknown) => active?.controller?.abort(reason);
+
+	const runRequest = async (
+		automatic: boolean,
+		throwOnFailed = false,
+	): Promise<Response | null> => {
 		if (stopped) {
 			return null;
 		}
 
-		executeCounter += 1;
-		const currentExecute = executeCounter;
-
-		abort();
-		clearTimeoutId();
-		loading(true);
-		aborted.value = false;
-		error.value = null;
-		response.value = null;
-		statusCode.value = null;
-
-		const requestOptions = prepareRequestOptions(fetchOptions, config);
-		const signal = resetController(requestOptions.signal);
+		const previous = active;
+		const run: Execution = { automatic };
+		const request = { ...config };
+		active = run;
+		const isCurrent = () => active === run;
+		let context: BeforeFetchContext | undefined;
+		let fetchResponse: Response | null = null;
+		let responseData: unknown = null;
+		let outcome: FetchOutcome | undefined;
+		const callbackErrors: unknown[] = [];
 		let canceled = false;
-		const context: BeforeFetchContext = {
-			url: resolveValue(url),
-			options: {
-				...requestOptions,
-				signal,
-			},
-			cancel() {
-				canceled = true;
-			},
-		};
-
-		let responseData: unknown | null = null;
-
 		try {
+			if (previous !== undefined) {
+				release(previous);
+				previous.controller?.abort();
+			}
+			if (!isCurrent()) {
+				return null;
+			}
+			state.value = {
+				...state.peek(),
+				phase: "fetching",
+				aborted: false,
+				error: null,
+				response: null,
+				statusCode: null,
+			};
+			if (!isCurrent()) {
+				return null;
+			}
+
+			const requestOptions = prepareRequestOptions(fetchOptions, request);
+			const requestUrl = resolveValue(url);
+			if (!isCurrent()) {
+				return null;
+			}
+			if (typeof AbortController === "function") {
+				const controller = new AbortController();
+				run.controller = controller;
+				const markAborted = () => {
+					if (isCurrent()) {
+						state.value = { ...state.peek(), aborted: true };
+					}
+				};
+				controller.signal.addEventListener("abort", markAborted, {
+					once: true,
+				});
+				const detach = bindAbortSignal(requestOptions.signal, controller);
+				run.detachAbort = () => {
+					detach();
+					controller.signal.removeEventListener("abort", markAborted);
+				};
+			}
+			context = {
+				url: requestUrl,
+				options: {
+					...requestOptions,
+					signal: run.controller?.signal ?? requestOptions.signal,
+				},
+				cancel() {
+					canceled = true;
+				},
+			};
+			if (!isCurrent()) {
+				return null;
+			}
 			if (options.beforeFetch !== undefined) {
 				const nextContext = await options.beforeFetch(context);
 				if (nextContext?.url !== undefined) {
@@ -411,31 +460,55 @@ export function useFetch<
 				}
 			}
 
-			if (!isCurrentExecution(currentExecute, executeCounter, stopped)) {
+			if (!isCurrent()) {
 				return null;
 			}
-
+			if (
+				run.controller !== undefined &&
+				context.options.signal !== run.controller.signal
+			) {
+				const detachOriginal = run.detachAbort;
+				const detachOverride = bindAbortSignal(
+					context.options.signal,
+					run.controller,
+				);
+				run.detachAbort = () => {
+					detachOriginal?.();
+					detachOverride();
+				};
+				context.options.signal = run.controller.signal;
+			}
 			const fetch = currentFetch();
-			if (canceled || fetch === undefined) {
+			if (canceled || fetch === undefined || !isCurrent()) {
 				return null;
 			}
 
 			const timeoutValue = resolveValue(timeout);
-			if (timeoutValue > 0) {
-				timeoutId = setTimeout(() => {
-					abort(createTimeoutReason(timeoutValue));
+			if (!isCurrent()) {
+				return null;
+			}
+			if (timeoutValue > 0 && run.controller !== undefined) {
+				const controller = run.controller;
+				run.timer = setTimeout(() => {
+					controller.abort(createTimeoutReason(timeoutValue));
 				}, timeoutValue);
 			}
 
-			const fetchResponse = await fetch(context.url, context.options);
-			if (currentExecute !== executeCounter || stopped) {
+			fetchResponse = await fetch(context.url, context.options);
+			if (!isCurrent()) {
 				return fetchResponse;
 			}
-
-			response.value = fetchResponse;
-			statusCode.value = fetchResponse.status;
-			responseData = await readResponse(fetchResponse, config.type);
-			if (!isCurrentExecution(currentExecute, executeCounter, stopped)) {
+			state.value = {
+				...state.peek(),
+				response: fetchResponse,
+				statusCode: fetchResponse.status,
+			};
+			if (!isCurrent()) {
+				return fetchResponse;
+			}
+			responseData = await readResponse(fetchResponse, request.type);
+			clearTimer(run);
+			if (!isCurrent()) {
 				return fetchResponse;
 			}
 
@@ -450,7 +523,7 @@ export function useFetch<
 					execute,
 					response: fetchResponse,
 				});
-				if (!isCurrentExecution(currentExecute, executeCounter, stopped)) {
+				if (!isCurrent()) {
 					return fetchResponse;
 				}
 				if (nextContext?.data !== undefined) {
@@ -458,111 +531,167 @@ export function useFetch<
 				}
 			}
 
-			data.value = responseData;
-			await responseEvent.trigger(fetchResponse);
+			state.value = { ...state.peek(), data: responseData };
+			outcome = { response: fetchResponse };
 			return fetchResponse;
 		} catch (caughtError) {
-			if (currentExecute !== executeCounter || stopped) {
-				if (throwOnFailed) {
-					throw caughtError;
-				}
-				return null;
-			}
-
+			clearTimer(run);
 			let nextError: unknown = caughtError;
-			if (!isAbortError(caughtError) && response.value === null) {
-				response.value = null;
-			}
-
-			if (options.onFetchError !== undefined) {
-				const nextContext = await options.onFetchError({
-					context,
-					data: responseData as Data | null,
-					error: caughtError,
-					execute,
-					response: response.value,
-				});
-				if (!isCurrentExecution(currentExecute, executeCounter, stopped)) {
-					if (throwOnFailed) {
-						throw caughtError;
+			if (
+				context !== undefined &&
+				isCurrent() &&
+				options.onFetchError !== undefined
+			) {
+				try {
+					const nextContext = await options.onFetchError({
+						context,
+						data: responseData as Data | null,
+						error: caughtError,
+						execute,
+						response: fetchResponse,
+					});
+					if (nextContext?.error !== undefined) {
+						nextError = nextContext.error;
 					}
-					return null;
-				}
-				if (nextContext?.error !== undefined) {
-					nextError = nextContext.error;
-				}
-				if (nextContext?.data !== undefined) {
-					responseData = nextContext.data;
+					if (nextContext?.data !== undefined) {
+						responseData = nextContext.data;
+					}
+				} catch (error) {
+					callbackErrors.push(error);
 				}
 			}
-
-			error.value = nextError;
-			if (updateDataOnError) {
-				data.value = responseData;
-			} else {
-				data.value = resolveInitialData();
+			if (isCurrent()) {
+				const nextData = updateDataOnError
+					? responseData
+					: resolveInitialData();
+				if (isCurrent()) {
+					state.value = { ...state.peek(), error: nextError, data: nextData };
+					outcome = { error: nextError };
+				}
 			}
-			await errorEvent.trigger(nextError);
-
 			if (throwOnFailed) {
 				throw nextError;
 			}
-
 			return null;
 		} finally {
-			if (currentExecute === executeCounter) {
-				clearTimeoutId();
-				clearExternalAbort();
-				if (!stopped) {
-					loading(false);
-					await finallyEvent.trigger();
+			release(run);
+			if (outcome !== undefined && isCurrent()) {
+				try {
+					if ("response" in outcome) {
+						await responseEvent.trigger(outcome.response);
+					} else {
+						await errorEvent.trigger(outcome.error);
+					}
+				} catch (error) {
+					callbackErrors.push(error);
 				}
+			}
+			if (isCurrent()) {
+				active = undefined;
+				finish();
+				try {
+					await finallyEvent.trigger();
+				} catch (error) {
+					callbackErrors.push(error);
+				}
+			}
+			if (callbackErrors.length > 0) {
+				if (throwOnFailed && outcome && "error" in outcome) {
+					callbackErrors.unshift(outcome.error);
+				}
+				const error =
+					callbackErrors.length === 1
+						? callbackErrors[0]
+						: new AggregateError(callbackErrors, "Fetch callbacks failed");
+				if (throwOnFailed) {
+					throw error;
+				}
+				reportCallbackError(error);
 			}
 		}
 	};
-	let stopPayloadWatch = () => {};
-	const watchPayload = () => {
-		stopPayloadWatch();
-		stopPayloadWatch = watch(
-			() => ({
-				payload: resolveValue(config.payload),
-				refetch: resolveValue(refetch),
-			}),
-			({ refetch: shouldRefetch }, previousValue) => {
-				if (previousValue !== undefined && shouldRefetch) {
-					void execute();
-				}
-			},
-			{ deep: true },
-		);
+	const execute = (throwOnFailed = false) => {
+		queued = undefined;
+		return runRequest(false, throwOnFailed);
 	};
-	const stopRefetchWatch = watch(
-		() => ({
-			refetch: resolveValue(refetch),
-			url: resolveValue(url),
-		}),
-		({ refetch: shouldRefetch }, previousValue) => {
-			if (previousValue !== undefined && shouldRefetch) {
-				void execute();
-			}
-		},
-	);
-	const baseShell = {} as UseFetchReturnBase<unknown>;
-	const shell = Object.create(baseShell) as UseFetchReturn<unknown>;
-	const waitUntilFinished = (): Promise<UseFetchReturnBase<unknown>> =>
-		new Promise<UseFetchReturnBase<unknown>>((resolve) => {
-			if (!isFetching.value && isFinished.value) {
-				resolve(baseShell);
+	const queueAutomatic = (immediate: boolean) => {
+		if (stopped || queued !== undefined || (!immediate && !shouldRefetch)) {
+			return;
+		}
+		const job = { immediate };
+		queued = job;
+		queueMicrotask(() => {
+			if (queued !== job) {
 				return;
 			}
-
-			const stop = watch(isFinished, (finished) => {
-				if (finished) {
-					stop();
-					resolve(baseShell);
-				}
-			});
+			queued = undefined;
+			if (job.immediate || shouldRefetch) {
+				void runRequest(true).catch(reportCallbackError);
+			}
 		});
+	};
+
+	let stopInputs: (() => void) | undefined;
+	let stopPayload: (() => void) | undefined;
+	let mountedScope: ReturnType<typeof getCurrentScope>;
+	const refreshPayloadWatch = () => {
+		stopPayload?.();
+		if (stopInputs === undefined) {
+			return;
+		}
+		const start = () =>
+			watch(
+				() => resolveValue(config.payload),
+				() => queueAutomatic(false),
+				{ deep: true, flush: "sync" },
+			);
+		stopPayload =
+			mountedScope === undefined ? start() : mountedScope.run(start);
+	};
+	const stopMonitoring = () => {
+		queued = undefined;
+		stopInputs?.();
+		stopPayload?.();
+		stopInputs = undefined;
+		stopPayload = undefined;
+		mountedScope = undefined;
+	};
+	const startMonitoring = () => {
+		if (stopped) {
+			return;
+		}
+		mountedScope = getCurrentScope();
+		shouldRefetch = resolveValue(refetch);
+		stopInputs = watch(
+			[() => resolveValue(refetch), () => resolveValue(url)],
+			([enabled]) => {
+				shouldRefetch = enabled;
+				queueAutomatic(false);
+			},
+			{ flush: "sync" },
+		);
+		refreshPayloadWatch();
+		if (immediate && active === undefined) {
+			queueAutomatic(true);
+		}
+		return () => {
+			const hadQueuedRequest = queued !== undefined;
+			stopMonitoring();
+			if (active?.automatic) {
+				cancel();
+			} else if (hadQueuedRequest && active === undefined) {
+				finish();
+			}
+		};
+	};
+	const waitUntilFinished = (): Promise<UseFetchReturnBase<unknown>> => {
+		if (state.peek().phase === "finished") {
+			return Promise.resolve(baseShell);
+		}
+		return new Promise((resolve) => {
+			waiters.add(resolve);
+		});
+	};
 	const setMethod =
 		(method: UseFetchMethod) =>
 		(
@@ -573,7 +702,7 @@ export function useFetch<
 				config.method = method;
 				config.payload = payload;
 				config.payloadType = payloadType;
-				watchPayload();
+				refreshPayloadWatch();
 			}
 
 			return shell;
@@ -604,22 +733,22 @@ export function useFetch<
 		}
 
 		stopped = true;
-		stopRefetchWatch();
-		stopPayloadWatch();
-		abort();
-		clearTimeoutId();
-		clearExternalAbort();
-		loading(false);
+		stopMonitoring();
+		if (active === undefined) {
+			finish();
+		} else {
+			cancel();
+		}
 	};
 	Object.assign(baseShell, {
 		isFinished: readonly(isFinished),
 		isFetching: readonly(isFetching),
 		canAbort: readonly(canAbort),
-		aborted: readonly(aborted),
-		statusCode: readonly(statusCode),
-		response: readonly(response),
-		error: readonly(error),
-		data: readonly(data),
+		aborted: readonly(computed(() => state.value.aborted)),
+		statusCode: readonly(computed(() => state.value.statusCode)),
+		response: readonly(computed(() => state.value.response)),
+		error: readonly(computed(() => state.value.error)),
+		data: readonly(computed(() => state.value.data)),
 		execute,
 		abort,
 		stop,
@@ -657,10 +786,11 @@ export function useFetch<
 
 	tryOnScopeDispose(stop);
 
-	if (immediate) {
-		void Promise.resolve().then(() => {
-			void execute();
-		});
+	try {
+		onMount(startMonitoring);
+	} catch {
+		// Outside molecule setup, automatic requests use the current scope.
+		startMonitoring();
 	}
 
 	return shell as UseFetchReturn<Data>;
