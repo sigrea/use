@@ -38,8 +38,9 @@ onError((error) => {
 });
 ```
 
-`on()` returns an `off()` handle. `off(fn)` removes one listener, and `clear()`
-removes all listeners.
+`on()` returns an `off()` handle for that registration. A function registered
+more than once runs once per trigger. `off(fn)` removes every registration of
+that function, and `clear()` removes all registrations.
 
 ```ts
 const hook = createEventHook<number>();
@@ -55,5 +56,4 @@ off();
 await hook.trigger(2);
 ```
 
-When a listener is registered inside a Sigrea scope, it is removed when that
-scope is disposed.
+Disposing a Sigrea scope removes registrations made in that scope.

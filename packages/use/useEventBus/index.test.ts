@@ -197,6 +197,61 @@ describe("useEventBus", () => {
 		expect(events.has("scope")).toBe(false);
 	});
 
+	it("keeps another scope's listener registration on the same bus key", async () => {
+		const first = useEventBus<number>("shared-scopes");
+		const second = useEventBus<number>("shared-scopes");
+		const firstScope = createScope();
+		const secondScope = createScope();
+		const listener = (value: number) => value;
+		runWithScope(firstScope, () => first.on(listener));
+		const secondRegistration = runWithScope(secondScope, () =>
+			second.on(listener),
+		);
+
+		await expect(first.emit(1)).resolves.toEqual([1]);
+		disposeScope(firstScope);
+		await expect(first.emit(2)).resolves.toEqual([2]);
+		secondRegistration.off();
+		secondRegistration.off();
+		await expect(first.emit(3)).resolves.toEqual([]);
+		disposeScope(secondScope);
+		expect(events.has("shared-scopes")).toBe(false);
+	});
+
+	it.each(["off", "reset"] as const)(
+		"keeps obsolete handles from removing a registration after %s",
+		async (remove) => {
+			const bus = useEventBus<number>("re-registered-listener");
+			const scope = createScope();
+			const listener = (value: number) => value;
+			const old = runWithScope(scope, () => bus.on(listener));
+			bus.on(listener);
+			bus.once(listener);
+			bus[remove](listener);
+			await expect(bus.emit(1)).resolves.toEqual([]);
+			const current = bus.on(listener);
+			old.off();
+			disposeScope(scope);
+			await expect(bus.emit(2)).resolves.toEqual([2]);
+			current.off();
+			await expect(bus.emit(3)).resolves.toEqual([]);
+		},
+	);
+
+	it("keeps a scoped once registration when a regular handle is stopped", async () => {
+		const bus = useEventBus<number>("shared-once");
+		const scope = createScope();
+		const listener = (value: number) => value;
+		const regular = bus.on(listener);
+		runWithScope(scope, () => bus.once(listener));
+
+		regular.off();
+		await expect(bus.emit(1)).resolves.toEqual([1]);
+		await expect(bus.emit(2)).resolves.toEqual([]);
+		disposeScope(scope);
+		expect(events.has("shared-once")).toBe(false);
+	});
+
 	it("uses the listener set snapshot for each emit", async () => {
 		const bus = useEventBus<number>("snapshot-off");
 		const calls: string[] = [];
