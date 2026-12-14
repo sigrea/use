@@ -27,14 +27,12 @@ that should not depend on Vue, React, or a template runtime.
 
 ## Install
 
+This package ships as ESM and requires Node.js 26 or later and
+[`@sigrea/core`](https://www.npmjs.com/package/@sigrea/core) 0.8.
+
 ```bash
 npm install @sigrea/use @sigrea/core
 ```
-
-[`@sigrea/core`](https://www.npmjs.com/package/@sigrea/core) is a peer
-dependency.
-
-Requires Node.js 24 or later.
 
 ## Quick Start
 
@@ -103,8 +101,6 @@ reported through the core handler. Configure the handler once in the application
 entry point or test setup before creating scoped utilities.
 
 ## Development
-
-This package supports Node.js 24 or later.
 
 See [CONTRIBUTING.md](https://github.com/sigrea/use/blob/main/CONTRIBUTING.md)
 for development and release commands.
