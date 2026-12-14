@@ -147,6 +147,42 @@ describe("createEventHook", () => {
 		expect(calls).toEqual([1]);
 	});
 
+	it("keeps a listener registered by another scope", async () => {
+		const hook = createEventHook<number>();
+		const firstScope = createScope();
+		const secondScope = createScope();
+		const listener = (value: number) => value;
+		runWithScope(firstScope, () => hook.on(listener));
+		const second = runWithScope(secondScope, () => hook.on(listener));
+
+		await expect(hook.trigger(1)).resolves.toEqual([1]);
+		disposeScope(firstScope);
+		await expect(hook.trigger(2)).resolves.toEqual([2]);
+		second.off();
+		second.off();
+		await expect(hook.trigger(3)).resolves.toEqual([]);
+		disposeScope(secondScope);
+	});
+
+	it.each(["off", "clear"] as const)(
+		"keeps obsolete handles from removing a registration after %s",
+		async (remove) => {
+			const hook = createEventHook<number>();
+			const scope = createScope();
+			const listener = (value: number) => value;
+			const old = runWithScope(scope, () => hook.on(listener));
+			hook.on(listener);
+			hook[remove](listener);
+			await expect(hook.trigger(1)).resolves.toEqual([]);
+			const current = hook.on(listener);
+			old.off();
+			disposeScope(scope);
+			await expect(hook.trigger(2)).resolves.toEqual([2]);
+			current.off();
+			await expect(hook.trigger(3)).resolves.toEqual([]);
+		},
+	);
+
 	it("can be imported and created without browser globals", async () => {
 		const mod = await import("./index");
 		const hook = mod.createEventHook<string>();

@@ -1,3 +1,8 @@
-import type { EventBusEvents, EventBusIdentifier } from "../types";
+import type { EventBusIdentifier, EventBusListener } from "../types";
 
-export const events = new Map<EventBusIdentifier, EventBusEvents>();
+export type Registrations<T = unknown> = Map<
+	EventBusListener<T>,
+	Set<() => void>
+>;
+
+export const events = new Map<EventBusIdentifier, Registrations>();
