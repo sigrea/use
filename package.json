@@ -48,7 +48,7 @@
 	},
 	"devDependencies": {
 		"@arethetypeswrong/core": "^0.18.5",
-		"@sigrea/core": "^0.7.0",
+		"@sigrea/core": "^0.8.0",
 		"@vitest/coverage-v8": "catalog:",
 		"jsdom": "^31.1.0",
 		"typescript": "5.9.3",
