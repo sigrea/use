@@ -35,9 +35,14 @@ opens. Pass `false` as the second argument to skip buffering.
 
 ## Permissions And Cleanup
 
-`autoClose` defaults to `true`. It closes the socket on `beforeunload` and when
-the current Sigrea scope is disposed. `stop()` removes watchers, timers, and
-listeners, clears buffered messages, and closes the socket.
+When a molecule unmounts, the hook removes listeners, cancels heartbeat and
+reconnection timers, and clears buffered messages. It opens a fresh socket on
+remount if `immediate` is enabled.
+
+`autoClose` defaults to `true` and closes the native socket on `beforeunload`,
+unmount, or scope disposal. With `autoClose: false`, callers that retain the
+native socket are responsible for closing it. `stop()` also closes the current
+socket and prevents future connections.
 
 Pass `window: null` or `webSocket: null` to avoid falling back to globals in SSR
 or tests.

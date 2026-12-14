@@ -6,7 +6,7 @@ import {
 	resolveTarget,
 	resolveValue,
 } from "../../shared";
-import { tryOnScopeDispose } from "../tryOnScopeDispose";
+import { bindAutoStart } from "../internal";
 import type {
 	MaybeTarget,
 	MaybeValue,
@@ -164,6 +164,7 @@ export function useWebSocket<
 	let explicitlyClosed = false;
 	let retried = 0;
 	let stopped = false;
+	let active = false;
 
 	const currentWindow = () => resolveTarget(windowTarget);
 	const currentConstructor = () =>
@@ -284,7 +285,12 @@ export function useWebSocket<
 	};
 	const scheduleReconnect = () => {
 		const reconnectOptions = resolveReconnectOptions(options.autoReconnect);
-		if (stopped || explicitlyClosed || reconnectOptions === undefined) {
+		if (
+			stopped ||
+			!active ||
+			explicitlyClosed ||
+			reconnectOptions === undefined
+		) {
 			return;
 		}
 
@@ -322,7 +328,7 @@ export function useWebSocket<
 		return message === responseMessage;
 	};
 	const startPongTimeout = () => {
-		if (heartbeatOptions === undefined || pongTimer !== undefined) {
+		if (!active || heartbeatOptions === undefined || pongTimer !== undefined) {
 			return;
 		}
 
@@ -354,6 +360,7 @@ export function useWebSocket<
 					error.value = null;
 					retried = 0;
 					options.onConnected?.(socket);
+					if (!active || ws.value !== socket) return;
 					heartbeatControls?.resume();
 					flushBuffer();
 				},
@@ -421,7 +428,7 @@ export function useWebSocket<
 	};
 
 	function connect(): void {
-		if (stopped || explicitlyClosed) {
+		if (stopped || !active || explicitlyClosed) {
 			return;
 		}
 
@@ -439,6 +446,7 @@ export function useWebSocket<
 		}
 
 		clearCurrentSocket(true);
+		if (stopped || !active || explicitlyClosed) return;
 
 		try {
 			const nextProtocols = normalizeProtocols(resolveValue(protocols));
@@ -450,11 +458,15 @@ export function useWebSocket<
 			if (nextBinaryType !== undefined) {
 				nextSocket.binaryType = nextBinaryType;
 			}
+			if (stopped || !active || explicitlyClosed) {
+				closeSocket(nextSocket);
+				return;
+			}
 
-			ws.value = nextSocket;
-			status.value = toStatus(nextSocket);
-			error.value = null;
 			bindSocketEvents(nextSocket);
+			ws.value = nextSocket;
+			if (ws.value === nextSocket) status.value = toStatus(nextSocket);
+			if (ws.value === nextSocket) error.value = null;
 		} catch (caughtError) {
 			error.value = caughtError;
 			ws.value = undefined;
@@ -463,7 +475,7 @@ export function useWebSocket<
 	}
 
 	const open = () => {
-		if (stopped) {
+		if (stopped || !active) {
 			return;
 		}
 
@@ -479,6 +491,7 @@ export function useWebSocket<
 		closeCurrentSocket(code, reason);
 	};
 	const send = (nextData: UseWebSocketSendData, useBuffer = true): boolean => {
+		if (stopped || !active) return false;
 		const socket = ws.value;
 		if (!isSocketOpen(socket)) {
 			if (useBuffer) {
@@ -512,13 +525,34 @@ export function useWebSocket<
 					immediate: false,
 				}));
 		heartbeatControls = scheduler(() => {
-			send(resolveHeartbeatMessage(heartbeatOptions.message), false);
-			startPongTimeout();
+			if (send(resolveHeartbeatMessage(heartbeatOptions.message), false)) {
+				startPongTimeout();
+			}
 		});
 		heartbeatControls.pause();
 	}
 
 	let isInitialWatchRun = true;
+	const deactivate = (closeSocketOnDeactivate: boolean) => {
+		if (!active) return;
+		active = false;
+		isInitialWatchRun = true;
+		retried = 0;
+		clearRetry();
+		clearBuffer();
+		clearCurrentSocket(closeSocketOnDeactivate);
+		clearClosingSockets();
+		clearSocketCleanups();
+	};
+
+	bindAutoStart(
+		() => {
+			active = !stopped;
+		},
+		() => deactivate(autoClose),
+		true,
+	);
+
 	const stopConnectionWatch = watch(
 		() => {
 			const nextProtocols = resolveValue(protocols);
@@ -529,6 +563,7 @@ export function useWebSocket<
 			};
 		},
 		(nextValue, previousValue) => {
+			if (!active) return;
 			const isInitial = isInitialWatchRun;
 			isInitialWatchRun = false;
 			syncSupport(nextValue.constructor);
@@ -586,18 +621,8 @@ export function useWebSocket<
 		stopped = true;
 		stopConnectionWatch();
 		stopBeforeUnload();
-		explicitlyClosed = true;
-		clearRetry();
-		clearBuffer();
-		clearCurrentSocket(true);
-		clearClosingSockets();
-		clearSocketCleanups();
-		heartbeatControls?.pause();
+		deactivate(true);
 	};
-
-	if (autoClose) {
-		tryOnScopeDispose(stop);
-	}
 
 	return {
 		data: readonly(data),

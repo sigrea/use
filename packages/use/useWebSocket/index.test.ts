@@ -1,4 +1,13 @@
-import { createScope, disposeScope, runWithScope, signal } from "@sigrea/core";
+import {
+	createScope,
+	disposeMolecule,
+	disposeScope,
+	molecule,
+	mountMolecule,
+	runWithScope,
+	signal,
+	unmountMolecule,
+} from "@sigrea/core";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type {
@@ -360,6 +369,125 @@ describe("useWebSocket", () => {
 		expect(secondSocket?.closeCalls).toEqual([
 			{ code: 1000, reason: undefined },
 		]);
+	});
+
+	it("closes on unmount and reconnects on remount even with autoConnect disabled", () => {
+		vi.useFakeTimers();
+		const instance = molecule(() => ({
+			connection: useFakeWebSocket("ws://example.test", {
+				autoConnect: false,
+				autoReconnect: { delay: 50 },
+				heartbeat: { interval: 10, pongTimeout: 20 },
+				window: new FakeWindow(),
+			}),
+		}))();
+		try {
+			expect(FakeWebSocket.instances).toHaveLength(0);
+			mountMolecule(instance);
+			const first = FakeWebSocket.instances[0];
+			first?.open();
+			vi.advanceTimersByTime(10);
+			expect(first?.sent).toEqual(["ping"]);
+
+			unmountMolecule(instance);
+			expect(first?.closeCalls).toHaveLength(1);
+			expect(instance.connection.ws.value).toBeUndefined();
+			expect(vi.getTimerCount()).toBe(0);
+			vi.advanceTimersByTime(100);
+			expect(FakeWebSocket.instances).toHaveLength(1);
+
+			mountMolecule(instance);
+			const second = FakeWebSocket.instances[1];
+			expect(instance.connection.ws.value).toBe(second);
+			second?.serverClose();
+			expect(vi.getTimerCount()).toBe(1);
+			unmountMolecule(instance);
+			expect(vi.getTimerCount()).toBe(0);
+			vi.advanceTimersByTime(100);
+			expect(FakeWebSocket.instances).toHaveLength(2);
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("detaches callbacks and stops heartbeat on unmount without closing an opted-out socket", () => {
+		vi.useFakeTimers();
+		const onMessage = vi.fn();
+		const instance = molecule(() => ({
+			connection: useFakeWebSocket("ws://example.test", {
+				autoClose: false,
+				heartbeat: { interval: 10, pongTimeout: 20 },
+				onMessage,
+				window: new FakeWindow(),
+			}),
+		}))();
+		try {
+			mountMolecule(instance);
+			const first = FakeWebSocket.instances[0];
+			first?.open();
+			vi.advanceTimersByTime(10);
+			expect(first?.sent).toEqual(["ping"]);
+
+			unmountMolecule(instance);
+			expect(first?.closeCalls).toHaveLength(0);
+			expect(instance.connection.ws.value).toBeUndefined();
+			expect(instance.connection.status.value).toBe("CLOSED");
+			first?.message("old");
+			expect(onMessage).not.toHaveBeenCalled();
+			expect(vi.getTimerCount()).toBe(0);
+
+			mountMolecule(instance);
+			const second = FakeWebSocket.instances[1];
+			expect(instance.connection.ws.value).toBe(second);
+			instance.connection.stop();
+			expect(second?.closeCalls).toHaveLength(1);
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("does not restart heartbeat after onConnected unmounts the molecule", () => {
+		vi.useFakeTimers();
+		const instance = molecule(() => ({
+			connection: useFakeWebSocket("ws://example.test", {
+				heartbeat: { interval: 10, pongTimeout: 20 },
+				onConnected: () => unmountMolecule(instance),
+				window: new FakeWindow(),
+			}),
+		}))();
+		try {
+			mountMolecule(instance);
+			const native = FakeWebSocket.instances[0];
+			native?.open();
+			expect(native?.closeCalls).toHaveLength(1);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("does not queue a reconnect if the retry delay callback unmounts the molecule", () => {
+		vi.useFakeTimers();
+		const instance = molecule(() => ({
+			connection: useFakeWebSocket("ws://example.test", {
+				autoReconnect: {
+					delay: () => {
+						unmountMolecule(instance);
+						return 50;
+					},
+				},
+				window: new FakeWindow(),
+			}),
+		}))();
+		try {
+			mountMolecule(instance);
+			FakeWebSocket.instances[0]?.serverClose();
+			expect(vi.getTimerCount()).toBe(0);
+			vi.advanceTimersByTime(100);
+			expect(FakeWebSocket.instances).toHaveLength(1);
+		} finally {
+			disposeMolecule(instance);
+		}
 	});
 
 	it("marks manual close as closed before the close event arrives", () => {
