@@ -11,6 +11,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type {
+	MaybeValue,
 	UseWebSocketOptions,
 	UseWebSocketSendData,
 	UseWebSocketWindowLike,
@@ -106,7 +107,7 @@ function resetSockets(): void {
 }
 
 function useFakeWebSocket<Data = unknown>(
-	url: string | URL | null | undefined,
+	url: MaybeValue<string | URL | null | undefined>,
 	options: UseWebSocketOptions<FakeWebSocket, FakeWindow> = {},
 ) {
 	return useWebSocket<Data, FakeWebSocket, FakeWindow>(url, options);
@@ -410,7 +411,7 @@ describe("useWebSocket", () => {
 		}
 	});
 
-	it("detaches callbacks and stops heartbeat on unmount without closing an opted-out socket", () => {
+	it("detaches callbacks and reuses an opted-out socket on remount", () => {
 		vi.useFakeTimers();
 		const onMessage = vi.fn();
 		const instance = molecule(() => ({
@@ -430,17 +431,97 @@ describe("useWebSocket", () => {
 
 			unmountMolecule(instance);
 			expect(first?.closeCalls).toHaveLength(0);
-			expect(instance.connection.ws.value).toBeUndefined();
+			expect(instance.connection.ws.value).toBe(first);
 			expect(instance.connection.status.value).toBe("CLOSED");
+			expect(first?.readyState).toBe(FakeWebSocket.OPEN);
 			first?.message("old");
 			expect(onMessage).not.toHaveBeenCalled();
 			expect(vi.getTimerCount()).toBe(0);
 
 			mountMolecule(instance);
-			const second = FakeWebSocket.instances[1];
-			expect(instance.connection.ws.value).toBe(second);
+			expect(FakeWebSocket.instances).toHaveLength(1);
+			expect(instance.connection.ws.value).toBe(first);
+			expect(instance.connection.status.value).toBe("OPEN");
+			first?.message("current");
+			expect(onMessage).toHaveBeenCalledOnce();
+			vi.advanceTimersByTime(10);
+			expect(first?.sent).toEqual(["ping", "ping"]);
+			unmountMolecule(instance);
 			instance.connection.stop();
-			expect(second?.closeCalls).toHaveLength(1);
+			expect(first?.closeCalls).toHaveLength(1);
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("closes the retained socket when the connection inputs change before remount", () => {
+		const url = signal("ws://example.test/first");
+		const instance = molecule(() => ({
+			connection: useFakeWebSocket(url, {
+				autoClose: false,
+				window: new FakeWindow(),
+			}),
+		}))();
+		try {
+			mountMolecule(instance);
+			const first = FakeWebSocket.instances[0];
+			unmountMolecule(instance);
+			url.value = "ws://example.test/second";
+			expect(first?.closeCalls).toHaveLength(0);
+
+			mountMolecule(instance);
+			const second = FakeWebSocket.instances[1];
+			expect(second?.url).toBe(url.value);
+			expect(first?.closeCalls).toHaveLength(1);
+			unmountMolecule(instance);
+			instance.connection.close(1000, "done");
+			expect(second?.closeCalls).toEqual([{ code: 1000, reason: "done" }]);
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("opens a new socket after the retained socket closes while unmounted", () => {
+		const instance = molecule(() => ({
+			connection: useFakeWebSocket("ws://example.test", {
+				autoClose: false,
+				window: new FakeWindow(),
+			}),
+		}))();
+		try {
+			mountMolecule(instance);
+			const first = FakeWebSocket.instances[0];
+			unmountMolecule(instance);
+			first?.serverClose();
+			expect(instance.connection.status.value).toBe("CLOSED");
+
+			mountMolecule(instance);
+			expect(first?.closeCalls).toHaveLength(0);
+			expect(FakeWebSocket.instances).toHaveLength(2);
+			expect(instance.connection.ws.value).toBe(FakeWebSocket.instances[1]);
+			instance.connection.stop();
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("keeps watching the URL after remount even when immediate is disabled", () => {
+		const url = signal("ws://example.test/first");
+		const instance = molecule(() => ({
+			connection: useFakeWebSocket(url, {
+				immediate: false,
+				window: new FakeWindow(),
+			}),
+		}))();
+		try {
+			mountMolecule(instance);
+			instance.connection.open();
+			unmountMolecule(instance);
+			url.value = "ws://example.test/hidden";
+			mountMolecule(instance);
+			expect(FakeWebSocket.instances).toHaveLength(1);
+			url.value = "ws://example.test/visible";
+			expect(FakeWebSocket.instances[1]?.url).toBe(url.value);
 		} finally {
 			disposeMolecule(instance);
 		}
@@ -485,6 +566,33 @@ describe("useWebSocket", () => {
 			expect(vi.getTimerCount()).toBe(0);
 			vi.advanceTimersByTime(100);
 			expect(FakeWebSocket.instances).toHaveLength(1);
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("does not apply an old reconnect timer to a newly mounted socket", () => {
+		vi.useFakeTimers();
+		const instance = molecule(() => ({
+			connection: useFakeWebSocket("ws://example.test", {
+				autoReconnect: {
+					delay: () => {
+						unmountMolecule(instance);
+						mountMolecule(instance);
+						return 50;
+					},
+				},
+				window: new FakeWindow(),
+			}),
+		}))();
+		try {
+			mountMolecule(instance);
+			FakeWebSocket.instances[0]?.serverClose();
+			const second = FakeWebSocket.instances[1];
+			expect(instance.connection.ws.value).toBe(second);
+			vi.advanceTimersByTime(100);
+			expect(FakeWebSocket.instances).toHaveLength(2);
+			expect(second?.closeCalls).toHaveLength(0);
 		} finally {
 			disposeMolecule(instance);
 		}
