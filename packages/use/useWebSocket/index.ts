@@ -299,20 +299,21 @@ export function useWebSocket<
 			typeof retries === "function"
 				? retries(retried)
 				: retries < 0 || retried < retries;
+		if (!active || explicitlyClosed) return;
 		if (!canRetry) {
 			onFailed?.();
 			return;
 		}
 
-		retried += 1;
+		const nextRetry = retried + 1;
+		const delay = resolveDelay(reconnectOptions.delay, nextRetry);
+		if (!active || explicitlyClosed) return;
+		retried = nextRetry;
 		clearRetry();
-		retryTimer = setTimeout(
-			() => {
-				retryTimer = undefined;
-				connect();
-			},
-			resolveDelay(reconnectOptions.delay, retried),
-		);
+		retryTimer = setTimeout(() => {
+			retryTimer = undefined;
+			connect();
+		}, delay);
 	};
 	const isHeartbeatResponse = (message: unknown): boolean => {
 		if (heartbeatOptions === undefined) {
@@ -332,19 +333,18 @@ export function useWebSocket<
 			return;
 		}
 
-		pongTimer = setTimeout(
-			() => {
-				pongTimer = undefined;
-				const socket = ws.value;
-				if (socket === undefined || stopped) {
-					return;
-				}
+		const timeout = resolveValue(heartbeatOptions.pongTimeout ?? 1000);
+		if (!active) return;
+		pongTimer = setTimeout(() => {
+			pongTimer = undefined;
+			const socket = ws.value;
+			if (socket === undefined || stopped) {
+				return;
+			}
 
-				explicitlyClosed = false;
-				closeSocket(socket);
-			},
-			resolveValue(heartbeatOptions.pongTimeout ?? 1000),
-		);
+			explicitlyClosed = false;
+			closeSocket(socket);
+		}, timeout);
 	};
 	const bindSocketEvents = (socket: TWebSocket) => {
 		socketCleanups.set(socket, [
