@@ -1,11 +1,12 @@
-import { readonly, signal, watch } from "@sigrea/core";
-
 import {
-	defaultWindow,
-	listen,
-	resolveTarget,
-	resolveValue,
-} from "../../shared";
+	getCurrentScope,
+	onUnmount,
+	readonly,
+	signal,
+	watch,
+} from "@sigrea/core";
+
+import { defaultWindow, resolveTarget, resolveValue } from "../../shared";
 import { tryOnScopeDispose } from "../tryOnScopeDispose";
 import type {
 	EventSourceLike,
@@ -78,6 +79,7 @@ export function useEventSource<
 	let explicitlyClosed = false;
 	let autoConnectEnabled = immediate;
 	let stopped = false;
+	let watchedSource: TEventSource | undefined;
 
 	const currentWindow = () =>
 		windowTarget === undefined
@@ -86,94 +88,90 @@ export function useEventSource<
 	const syncSupport = (window: TWindow | null | undefined) => {
 		isSupported.value = isEventSourceSupported(window);
 	};
-	const clearEventCleanups = () => {
-		for (const cleanup of eventCleanups) {
-			cleanup();
+	const releaseSource = (
+		source: TEventSource | undefined,
+		cleanups: Array<() => void>,
+	) => {
+		try {
+			for (const cleanup of cleanups) {
+				cleanup();
+			}
+		} finally {
+			source?.close();
 		}
-		eventCleanups = [];
 	};
 	const closeCurrentSource = () => {
-		const currentSource = eventSource.value;
+		const currentSource = eventSource.peek();
+		const cleanups = eventCleanups;
+		eventCleanups = [];
+		watchedSource = undefined;
 
-		clearEventCleanups();
-		eventSource.value = undefined;
-		status.value = "CLOSED";
-		currentSource?.close();
+		try {
+			eventSource.value = undefined;
+		} finally {
+			releaseSource(currentSource, cleanups);
+		}
+		if (eventSource.peek() === undefined) {
+			status.value = "CLOSED";
+		}
 	};
 	const readMessage = (messageEvent: MessageEvent) => {
 		data.value = serializer.read(messageEvent.data);
 		lastEventId.value = messageEvent.lastEventId;
 	};
-	const bindSourceEvents = (source: TEventSource) => {
-		eventCleanups = [
-			listen(
-				source,
-				"open",
-				() => {
-					if (eventSource.value !== source || stopped) {
-						return;
-					}
+	const bindSourceEvents = (
+		source: TEventSource,
+		cleanups: Array<() => void>,
+	) => {
+		const bind = (name: string, listener: (event: Event) => void) => {
+			source.addEventListener(name, listener, { passive: true });
+			cleanups.push(() => source.removeEventListener(name, listener));
+		};
+		bind("open", () => {
+			if (eventSource.value !== source || stopped) {
+				return;
+			}
 
-					status.value = "OPEN";
-					error.value = null;
-				},
-				{ passive: true },
-			),
-			listen(
-				source,
-				"error",
-				(sourceError) => {
-					if (eventSource.value !== source || stopped) {
-						return;
-					}
+			status.value = "OPEN";
+			error.value = null;
+		});
+		bind("error", (sourceError) => {
+			if (eventSource.value !== source || stopped) {
+				return;
+			}
 
-					status.value = toStatus(source);
-					error.value = sourceError;
+			status.value = toStatus(source);
+			error.value = sourceError;
 
-					if (source.readyState === CLOSED) {
-						closeCurrentSource();
-					}
-				},
-				{ passive: true },
-			),
-			listen(
-				source,
-				"message",
-				(sourceEvent) => {
-					if (eventSource.value !== source || stopped) {
-						return;
-					}
+			if (source.readyState === CLOSED) {
+				closeCurrentSource();
+			}
+		});
+		bind("message", (sourceEvent) => {
+			if (eventSource.value !== source || stopped) {
+				return;
+			}
 
-					event.value = undefined;
-					readMessage(sourceEvent as MessageEvent);
-				},
-				{ passive: true },
-			),
-		];
+			event.value = undefined;
+			readMessage(sourceEvent as MessageEvent);
+		});
 
 		for (const eventName of new Set(events)) {
 			if (eventName === "message") {
 				continue;
 			}
 
-			eventCleanups.push(
-				listen(
-					source,
-					eventName,
-					(sourceEvent) => {
-						if (eventSource.value !== source || stopped) {
-							return;
-						}
+			bind(eventName, (sourceEvent) => {
+				if (eventSource.value !== source || stopped) {
+					return;
+				}
 
-						event.value = eventName;
-						readMessage(sourceEvent as MessageEvent);
-					},
-					{ passive: true },
-				),
-			);
+				event.value = eventName;
+				readMessage(sourceEvent as MessageEvent);
+			});
 		}
 	};
-	function connect() {
+	function connect(automatic = false) {
 		if (stopped || explicitlyClosed) {
 			return;
 		}
@@ -193,17 +191,27 @@ export function useEventSource<
 
 		closeCurrentSource();
 
+		let nextSource: TEventSource | undefined;
+		const cleanups: Array<() => void> = [];
 		try {
-			const nextSource = new window.EventSource(nextUrl, {
+			nextSource = new window.EventSource(nextUrl, {
 				withCredentials,
 			});
-			eventSource.value = nextSource;
+			bindSourceEvents(nextSource, cleanups);
+		} catch (caughtError) {
+			releaseSource(nextSource, cleanups);
+			error.value = caughtError;
+			return;
+		}
+
+		eventCleanups = cleanups;
+		if (automatic) {
+			watchedSource = nextSource;
+		}
+		eventSource.value = nextSource;
+		if (eventSource.peek() === nextSource) {
 			error.value = null;
 			status.value = toStatus(nextSource);
-			bindSourceEvents(nextSource);
-		} catch (caughtError) {
-			error.value = caughtError;
-			status.value = "CLOSED";
 		}
 	}
 
@@ -212,7 +220,6 @@ export function useEventSource<
 			return;
 		}
 
-		closeCurrentSource();
 		explicitlyClosed = false;
 		autoConnectEnabled = true;
 		connect();
@@ -222,15 +229,12 @@ export function useEventSource<
 		autoConnectEnabled = false;
 		closeCurrentSource();
 	};
-	let isInitialWatchRun = true;
 	const stopWatch = watch(
 		() => ({
 			url: resolveValue(url),
 			window: currentWindow(),
 		}),
-		({ url: nextUrl, window }) => {
-			const isInitial = isInitialWatchRun;
-			isInitialWatchRun = false;
+		({ url: nextUrl, window }, previous) => {
 			syncSupport(window);
 
 			if (
@@ -245,15 +249,24 @@ export function useEventSource<
 			if (
 				explicitlyClosed ||
 				!autoConnectEnabled ||
-				(!isInitial && !autoConnect)
+				(previous === undefined
+					? eventSource.peek() !== undefined
+					: !autoConnect)
 			) {
 				return;
 			}
 
-			connect();
+			connect(true);
 		},
 		{ immediate: true, flush: "sync" },
 	);
+	if (getCurrentScope() !== undefined) {
+		onUnmount(() => {
+			if (watchedSource !== undefined && eventSource.peek() === watchedSource) {
+				closeCurrentSource();
+			}
+		});
+	}
 	const stop = () => {
 		if (stopped) {
 			return;

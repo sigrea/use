@@ -50,6 +50,9 @@ source.close();
 
 When `url` is reactive, `autoConnect` reconnects to the new URL by default.
 Calling `close()` stops that automatic reconnect until `open()` is called.
+In a molecule, connections opened by the URL watcher close on unmount and can
+reconnect on the next mount. A connection opened manually lasts until it is
+closed, replaced, or the molecule is disposed.
 
 ## Data Serialization
 
