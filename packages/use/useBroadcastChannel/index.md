@@ -35,6 +35,9 @@ name.value = "second";
 
 ## Cleanup
 
+In a molecule, the channel closes on unmount and reopens on remount. Call
+`close()` or `stop()` to keep it closed.
+
 ```ts
 channel.close();
 channel.stop();
