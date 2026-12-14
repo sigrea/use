@@ -25,8 +25,8 @@ importers:
         specifier: ^0.18.5
         version: 0.18.5
       '@sigrea/core':
-        specifier: ^0.7.0
-        version: 0.7.4
+        specifier: ^0.8.0
+        version: 0.8.0
       '@vitest/coverage-v8':
         specifier: 'catalog:'
         version: 5.1.2(@vitest/browser@5.1.2)(vitest@5.1.2)
@@ -367,9 +367,9 @@ packages:
   '@polka/url@1.0.0-next.29':
     resolution: {integrity: sha512-wwQAWhWSuHaag8c4q/KN/vCoeOJYshAIvMQwD4GpSb3OiZklFfvAgmj0VCBBImRpuF/aFgIRzllXlVX93Jevww==}
 
-  '@sigrea/core@0.7.4':
-    resolution: {integrity: sha512-opeAhu++UHaFup8gLcXoZ9vRZ4zueUNfSCM41Ex12gmm9jg/rJHYKhzQqX0nYWmWvedZ8ZRCSaLCTgg1xDlXgA==}
-    engines: {node: '>=24'}
+  '@sigrea/core@0.8.0':
+    resolution: {integrity: sha512-sd6ES7pJXC3ehvpC2vtWrthT62nvvgZ5A+9fvY/wvMKfpnw/mjI5GGBakzZTx3GtXH6i0vMmgrUpAC5awb3Ktw==}
+    engines: {node: '>=26'}
 
   '@testing-library/dom@10.4.2':
     resolution: {integrity: sha512-yzr2S9HyAIdhz2/6qHgbs665Q7PKVcDF05vsOlHPxG1mo36gKVesdYVeDLnXgfjJ03CrKRk08knc6+E/9m8v2Q==}
@@ -1314,7 +1314,7 @@ snapshots:
 
   '@polka/url@1.0.0-next.29': {}
 
-  '@sigrea/core@0.7.4':
+  '@sigrea/core@0.8.0':
     dependencies:
       alien-signals: 3.2.1
 
