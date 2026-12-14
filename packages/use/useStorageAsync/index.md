@@ -41,8 +41,12 @@ state.value = null;
 state.remove();
 ```
 
-Assigning `null` or calling `remove()` removes the storage item. `stop()` stops
-the signal watcher and storage event listener.
+Assigning `null` or calling `remove()` removes the storage item. Calling `stop()`
+or disposing the owning scope stops storage synchronization. Pending writes
+finish in order and still report failures to `onError`. Later assignments
+update only the signal. A pending read can
+no longer update the signal, populate defaults, or call `onReady`. An `await`
+that is still pending resolves with the current value.
 
 ## Options
 

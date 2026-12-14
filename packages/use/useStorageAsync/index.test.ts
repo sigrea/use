@@ -1,8 +1,12 @@
 import {
+	createScope,
+	disposeMolecule,
+	disposeScope,
 	disposeTrackedMolecules,
 	molecule,
 	mountMolecule,
 	nextTick,
+	runWithScope,
 	signal,
 	trackMolecule,
 } from "@sigrea/core";
@@ -552,6 +556,100 @@ describe("useStorageAsync", () => {
 
 		expect(storage.setItemCalls).toEqual([]);
 		expect(storage.data.has(KEY)).toBe(false);
+	});
+
+	it("settles without persisting defaults when disposed during a mounted read", async () => {
+		const storage = new DeferredStorage();
+		const onReady = vi.fn();
+		const create = molecule(() => ({
+			stored: useStorageAsync(KEY, "fallback", storage, {
+				initOnMounted: true,
+				onReady,
+			}),
+		}));
+		const instance = create();
+		trackMolecule(instance);
+		mountMolecule(instance);
+		expect(storage.getItemCalls).toEqual([KEY]);
+
+		disposeMolecule(instance);
+		await expect(instance.stored).resolves.toMatchObject({ value: "fallback" });
+		storage.resolveRead(KEY, null);
+		await nextTick();
+		expect(storage.setItemCalls).toEqual([]);
+		expect(onReady).not.toHaveBeenCalled();
+	});
+
+	it("ignores a read rejection after its scope is disposed", async () => {
+		const scope = createScope();
+		let rejectRead!: (error: unknown) => void;
+		const storage = new FakeAsyncStorage();
+		vi.spyOn(storage, "getItem").mockReturnValue(
+			new Promise((_resolve, reject) => {
+				rejectRead = reject;
+			}),
+		);
+		const onReady = vi.fn();
+		const onError = vi.fn();
+		const stored = runWithScope(scope, () =>
+			useStorageAsync(KEY, "fallback", storage, { onReady, onError }),
+		);
+
+		disposeScope(scope);
+		rejectRead(new Error("read failed"));
+		await expect(stored).resolves.toMatchObject({ value: "fallback" });
+		await nextTick();
+		expect(onReady).not.toHaveBeenCalled();
+		expect(onError).not.toHaveBeenCalled();
+	});
+
+	it("finishes accepted writes in order after disposal without accepting new writes", async () => {
+		const scope = createScope();
+		const storage = new DeferredWriteStorage();
+		storage.data.set(KEY, "original");
+		const stored = runWithScope(scope, () =>
+			useStorageAsync(KEY, "fallback", storage),
+		);
+		await stored;
+
+		stored.value = "first";
+		stored.value = "second";
+		await vi.waitFor(() =>
+			expect(storage.setItemCalls).toEqual([[KEY, "first"]]),
+		);
+		disposeScope(scope);
+		stored.value = "local only";
+		storage.resolveWrite();
+		await vi.waitFor(() =>
+			expect(storage.setItemCalls).toEqual([
+				[KEY, "first"],
+				[KEY, "second"],
+			]),
+		);
+		storage.resolveWrite();
+		await vi.waitFor(() => expect(storage.data.get(KEY)).toBe("second"));
+		expect(stored.value).toBe("local only");
+	});
+
+	it("reports a failed write accepted before disposal", async () => {
+		const scope = createScope();
+		const storage = new DeferredWriteStorage();
+		storage.data.set(KEY, "original");
+		const onError = vi.fn();
+		const stored = runWithScope(scope, () =>
+			useStorageAsync(KEY, "fallback", storage, { onError }),
+		);
+		await stored;
+		stored.value = "next";
+		await vi.waitFor(() =>
+			expect(storage.setItemCalls).toEqual([[KEY, "next"]]),
+		);
+
+		disposeScope(scope);
+		const error = new Error("write failed");
+		storage.rejectWrite(error);
+		await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(error));
+		expect(storage.data.get(KEY)).toBe("original");
 	});
 
 	it("does not write defaults when default serialization finishes after stop", async () => {
