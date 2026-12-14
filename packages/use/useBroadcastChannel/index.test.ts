@@ -1,5 +1,12 @@
-import { signal } from "@sigrea/core";
-import { describe, expect, it } from "vite-plus/test";
+import {
+	disposeMolecule,
+	molecule,
+	mountMolecule,
+	signal,
+	unmountMolecule,
+	watch,
+} from "@sigrea/core";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import type {
 	BroadcastChannelLike,
@@ -168,6 +175,35 @@ describe("useBroadcastChannel", () => {
 		result.stop();
 	});
 
+	it("reports lack of support if a construction error watcher closes the channel", () => {
+		const name = signal("first");
+		const constructionError = new DOMException("Cannot open", "SecurityError");
+		class ConditionalChannel extends FakeBroadcastChannel {
+			constructor(name: string) {
+				if (name === "second") throw constructionError;
+				super(name);
+			}
+		}
+		const result = useBroadcastChannel({
+			name,
+			window: {
+				BroadcastChannel: ConditionalChannel,
+			} as unknown as BroadcastChannelWindowLike,
+		});
+		const stopWatching = watch(result.error, () => result.close(), {
+			flush: "sync",
+		});
+		try {
+			name.value = "second";
+			expect(result.error.value).toBe(constructionError);
+			expect(result.isSupported.value).toBe(false);
+			expect(result.channel.value).toBeUndefined();
+		} finally {
+			stopWatching();
+			result.stop();
+		}
+	});
+
 	it("closes the current channel", () => {
 		const result = useBroadcastChannel({
 			name: "sigrea",
@@ -260,5 +296,89 @@ describe("useBroadcastChannel", () => {
 		expect(first.closed).toBe(true);
 		expect(result.channel.value).toBeUndefined();
 		expect(result.isClosed.value).toBe(true);
+	});
+
+	it("closes the mounted channel and reopens it when the molecule remounts", () => {
+		const name = signal("first");
+		const instance = molecule(() => ({
+			channel: useBroadcastChannel({ name, window: createWindow() }),
+		}))();
+		const result = instance.channel;
+
+		try {
+			expect(result.channel.value).toBeUndefined();
+			mountMolecule(instance);
+			const first = result.channel.value as FakeBroadcastChannel;
+			expect(first.name).toBe("first");
+			const closeFirst = vi.spyOn(first, "close");
+
+			unmountMolecule(instance);
+			expect(closeFirst).toHaveBeenCalledTimes(1);
+			expect(result.channel.value).toBeUndefined();
+			expect(result.isClosed.value).toBe(true);
+			first.dispatchMessage("old");
+			expect(result.data.value).toBeUndefined();
+
+			mountMolecule(instance);
+			const second = result.channel.value as FakeBroadcastChannel;
+			expect(second).not.toBe(first);
+			expect(second.name).toBe("first");
+			second.dispatchMessage("new");
+			expect(result.data.value).toBe("new");
+			result.close();
+			unmountMolecule(instance);
+			mountMolecule(instance);
+			expect(second.closed).toBe(true);
+			expect(result.channel.value).toBeUndefined();
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("does not leave listeners when a watcher closes a newly published channel", () => {
+		const name = signal("first");
+		const result = useBroadcastChannel({ name, window: createWindow() });
+		let replacement: FakeBroadcastChannel | undefined;
+		const stopWatching = watch(
+			result.channel,
+			(next) => {
+				if (next?.name === "second") {
+					replacement = next as FakeBroadcastChannel;
+					result.close();
+				}
+			},
+			{ flush: "sync" },
+		);
+
+		try {
+			name.value = "second";
+			expect(replacement?.closed).toBe(true);
+			expect(result.channel.value).toBeUndefined();
+			expect(result.isClosed.value).toBe(true);
+			replacement?.dispatchMessage("old");
+			expect(result.data.value).toBeUndefined();
+		} finally {
+			stopWatching();
+			result.stop();
+		}
+	});
+
+	it("attaches listeners immediately when an unrelated molecule setup changes the name", () => {
+		const name = signal("first");
+		const result = useBroadcastChannel({ name, window: createWindow() });
+		const Other = molecule(() => {
+			name.value = "second";
+			return {};
+		});
+		const other = Other();
+		try {
+			const next = result.channel.value as FakeBroadcastChannel;
+			expect(next.name).toBe("second");
+			next.dispatchMessage("now");
+			expect(result.data.value).toBe("now");
+		} finally {
+			disposeMolecule(other);
+			result.stop();
+		}
 	});
 });
