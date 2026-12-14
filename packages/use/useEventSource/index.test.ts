@@ -2,12 +2,17 @@
 
 import {
 	createScope,
+	disposeMolecule,
 	disposeScope,
 	disposeTrackedMolecules,
+	molecule,
+	mountMolecule,
 	runWithScope,
 	signal,
+	unmountMolecule,
+	watch,
 } from "@sigrea/core";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type {
 	EventSourceLike,
@@ -416,5 +421,127 @@ describe("useEventSource", () => {
 
 		result.open();
 		expect(FakeEventSource.instances).toHaveLength(1);
+	});
+
+	it("closes a watch-acquired connection on unmount and reconnects on remount", () => {
+		const url = signal("https://example.com/one");
+		const create = molecule(() => ({
+			stream: useEventSource(url, ["notice"], { window: new FakeWindow() }),
+		}));
+		const instance = create();
+		try {
+			mountMolecule(instance);
+			const first = latestSource();
+			const remove = vi.spyOn(first, "removeEventListener");
+			first.emitMessage("initial", "1");
+			unmountMolecule(instance);
+			expect(first.closeCalls).toBe(1);
+			expect(remove.mock.calls.map(([name]) => name)).toEqual([
+				"open",
+				"error",
+				"message",
+				"notice",
+			]);
+			expect(instance.stream.status.value).toBe("CLOSED");
+			expect(instance.stream.eventSource.value).toBeUndefined();
+			first.emitNamed("notice", "late", "2");
+			expect(instance.stream.data.value).toBe("initial");
+			url.value = "https://example.com/two";
+			expect(FakeEventSource.instances).toHaveLength(1);
+
+			mountMolecule(instance);
+			const second = latestSource();
+			expect(FakeEventSource.instances).toHaveLength(2);
+			expect(second.url).toBe("https://example.com/two");
+			second.emitNamed("notice", "new", "3");
+			expect(instance.stream.data.value).toBe("new");
+			disposeMolecule(instance);
+			expect(second.closeCalls).toBe(1);
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("opens once per mount without reconnecting on URL changes when autoConnect is false", () => {
+		const url = signal("https://example.com/one");
+		const create = molecule(() => ({
+			stream: useEventSource(url, [], {
+				autoConnect: false,
+				window: new FakeWindow(),
+			}),
+		}));
+		const instance = create();
+		try {
+			mountMolecule(instance);
+			const first = latestSource();
+			url.value = "https://example.com/two";
+			expect(first.closeCalls).toBe(0);
+			expect(FakeEventSource.instances).toHaveLength(1);
+
+			unmountMolecule(instance);
+			expect(first.closeCalls).toBe(1);
+			mountMolecule(instance);
+			expect(FakeEventSource.instances).toHaveLength(2);
+			expect(latestSource().url).toBe("https://example.com/two");
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("leaves a manually replaced connection open until it is closed or disposed", () => {
+		const create = molecule(() => ({
+			stream: useEventSource("https://example.com/events", [], {
+				window: new FakeWindow(),
+			}),
+		}));
+		const instance = create();
+		try {
+			mountMolecule(instance);
+			const first = latestSource();
+			instance.stream.open();
+			const manual = latestSource();
+			expect(first.closeCalls).toBe(1);
+			unmountMolecule(instance);
+			expect(manual.closeCalls).toBe(0);
+			expect(instance.stream.eventSource.value).toBe(manual);
+
+			disposeMolecule(instance);
+			expect(manual.closeCalls).toBe(1);
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("removes listeners when a synchronous observer closes a newly published source", () => {
+		const result = useEventSource("https://example.com/events", [], {
+			immediate: false,
+			window: new FakeWindow(),
+		});
+		const remove = vi.spyOn(FakeEventSource.prototype, "removeEventListener");
+		const stopWatch = watch(
+			result.eventSource,
+			(source) => {
+				if (source !== undefined) {
+					result.close();
+				}
+			},
+			{ flush: "sync" },
+		);
+
+		try {
+			result.open();
+			expect(latestSource().closeCalls).toBe(1);
+			expect(result.eventSource.value).toBeUndefined();
+			expect(result.status.value).toBe("CLOSED");
+			expect(remove.mock.calls.map(([name]) => name)).toEqual([
+				"open",
+				"error",
+				"message",
+			]);
+		} finally {
+			stopWatch();
+			result.stop();
+			remove.mockRestore();
+		}
 	});
 });
