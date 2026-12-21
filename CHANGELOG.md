@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.0
+
+[compare changes](https://github.com/sigrea/use/compare/v0.2.2...v0.3.0)
+
+### Breaking changes
+
+- `@sigrea/use` now ships as ESM only and requires Node.js 26 or later and `@sigrea/core` 0.8.x. In Node.js, `import` and `require()` load the same module.
+- In a molecule, `useFetch` starts automatic requests on mount and cancels them on unmount. To fetch before mount or during server rendering, call `execute()`. Set `immediate: false` to skip the request on mount.
+- `useWebSocket` now closes the socket by default on unmount. It also clears buffered messages, listeners, and timers. With `autoClose: false`, the socket stays open and can be reused on remount if the connection settings still match.
+
+### Fixes
+
+- `useFetch` sends one request when the URL and payload change together. A late response from an earlier request can no longer overwrite the latest result.
+- Errors in `useFetch` event listeners no longer change the request result. Use `execute(true)` to catch them.
+- `createEventHook` and `useEventBus` give each registration its own unsubscribe handle. A callback shared across scopes still runs once per event.
+- `useBroadcastChannel` and `useEventSource` close automatic connections on unmount. An EventSource opened with `open()` stays active until closed, replaced, or disposed.
+- `useStorageAsync` ignores pending reads when its scope is disposed. Queued writes still finish in order.
 
 ## v0.2.2
 
