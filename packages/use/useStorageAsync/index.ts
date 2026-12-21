@@ -1,6 +1,8 @@
 import {
 	computed,
 	deepSignal,
+	getCurrentScope,
+	onDispose,
 	onMount,
 	shallowDeepSignal,
 	toRawDeepSignal,
@@ -295,6 +297,7 @@ export function useStorageAsync<T>(
 		shallow = false,
 		writeDefaults = true,
 	} = options;
+	const owner = getCurrentScope();
 	const windowTarget =
 		options.window !== undefined
 			? options.window
@@ -317,6 +320,7 @@ export function useStorageAsync<T>(
 	let storageReady = !initOnMounted;
 	let suppressStorageWrite = 0;
 	let writeQueue = Promise.resolve();
+	let detachFromOwner: (() => void) | undefined;
 
 	let resolveReady!: () => void;
 	const readyPromise = new Promise<void>((resolve) => {
@@ -367,6 +371,9 @@ export function useStorageAsync<T>(
 			event === undefined || event.newValue === null
 				? await currentStorage.getItem(currentKey)
 				: event.newValue;
+		if (stopped) {
+			return null;
+		}
 		const defaultValue = resolveDefault() as T;
 
 		if (rawValue === null) {
@@ -387,7 +394,7 @@ export function useStorageAsync<T>(
 		}
 
 		const value = (await serializer.read(rawValue)) as T;
-		if (event !== undefined || !mergeDefaults) {
+		if (stopped || event !== undefined || !mergeDefaults) {
 			return value;
 		}
 
@@ -408,24 +415,23 @@ export function useStorageAsync<T>(
 		return value;
 	};
 	const write = (value: T | null): Promise<void> => {
+		if (stopped) {
+			return Promise.resolve();
+		}
 		const currentStorage = resolveCurrentStorage();
 		if (currentStorage === undefined) {
 			return Promise.resolve();
 		}
-
-		const operationId = ++readOperationId;
 		const currentKey = resolveKey();
 		const currentWindow = resolveCurrentWindow();
-		const run = async (): Promise<void> => {
-			if (stopped) {
-				return;
-			}
+		if (stopped) {
+			return Promise.resolve();
+		}
 
+		const operationId = ++readOperationId;
+		const run = async (): Promise<void> => {
 			try {
 				const oldValue = await currentStorage.getItem(currentKey);
-				if (stopped) {
-					return;
-				}
 
 				if (value == null) {
 					await currentStorage.removeItem(currentKey);
@@ -456,7 +462,7 @@ export function useStorageAsync<T>(
 				const serialized = await serializer.write(
 					toSerializableValue(value) as T,
 				);
-				if (stopped || oldValue === serialized) {
+				if (oldValue === serialized) {
 					return;
 				}
 
@@ -515,7 +521,7 @@ export function useStorageAsync<T>(
 		}
 
 		const currentStorage = resolveCurrentStorage();
-		if (currentStorage === undefined) {
+		if (stopped || currentStorage === undefined) {
 			if (notifyReady) {
 				completeReady();
 			}
@@ -523,6 +529,9 @@ export function useStorageAsync<T>(
 		}
 
 		const currentKey = resolveKey();
+		if (stopped) {
+			return;
+		}
 		if (event !== undefined) {
 			if (event.storageArea !== null && event.storageArea !== currentStorage) {
 				return;
@@ -563,6 +572,9 @@ export function useStorageAsync<T>(
 				return;
 			}
 
+			if (stopped) {
+				return;
+			}
 			const nextValue = await read(currentStorage, currentKey, event, () => {
 				return (
 					operationId === readOperationId &&
@@ -585,7 +597,9 @@ export function useStorageAsync<T>(
 			}
 			setState(nextValue);
 		} catch (error) {
-			onError(error);
+			if (!stopped) {
+				onError(error);
+			}
 		} finally {
 			if (notifyReady) {
 				completeReady();
@@ -652,24 +666,33 @@ export function useStorageAsync<T>(
 	const stored = computed<T | null>({
 		get: getState,
 		set: (value) => {
-			if (!Object.is(getState(), value)) {
+			if (!stopped && !Object.is(getState(), value)) {
 				suppressNextStorageWrite();
 			}
 			setState(value);
 			void write(value);
 		},
 	}) as unknown as UseStorageAsyncReturn<T>;
-	Object.defineProperty(stored, "stop", {
-		configurable: true,
-		enumerable: false,
-		value: () => {
-			stopped = true;
-			readOperationId += 1;
+	const stop = () => {
+		if (stopped) {
+			return;
+		}
+		stopped = true;
+		readOperationId += 1;
+		detachFromOwner?.();
+		detachFromOwner = undefined;
+		try {
 			stopValueWatch();
 			stopStorageWatch();
 			stopEventWatch?.();
+		} finally {
 			completeReady(false);
-		},
+		}
+	};
+	Object.defineProperty(stored, "stop", {
+		configurable: true,
+		enumerable: false,
+		value: stop,
 	});
 	const awaitResult = Object.create(stored) as RemovableSignal<T | null>;
 	// biome-ignore lint/suspicious/noThenProperty: await should resolve to a non-thenable signal wrapper.
@@ -701,6 +724,10 @@ export function useStorageAsync<T>(
 			}, onRejected);
 		},
 	});
+
+	if (owner !== undefined) {
+		detachFromOwner = onDispose(stop, owner);
+	}
 
 	if (initOnMounted) {
 		try {
