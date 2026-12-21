@@ -46,8 +46,12 @@ scroll container layout matches the scroll direction.
 | `left` | `display: flex; flex-direction: row-reverse;` |
 | `right` | `display: flex;` |
 
-Use `canLoadMore` to stop loading when there is no more content. Otherwise the
-loader continues while the container still has space.
+Return `false` from `canLoadMore` when there is no more content. After a
+successful load, the loader keeps filling the container while it has space.
+
+If the loader throws or rejects, `error` holds the failure. The next scroll,
+a change in visibility or `canLoadMore`, or a call to `reset()` can retry the
+load. Retries respect the same minimum `interval`.
 
 ## SSR
 
