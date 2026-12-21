@@ -1,4 +1,4 @@
-import { disposeTrackedMolecules } from "@sigrea/core";
+import { disposeTrackedMolecules, signal, watch } from "@sigrea/core";
 import {
 	afterEach,
 	beforeEach,
@@ -430,38 +430,242 @@ describe("useInfiniteScroll", () => {
 		infinite.stop();
 	});
 
-	it("records load errors without leaving loading active", async () => {
-		const element = createScrollElement({
-			clientHeight: 100,
-			scrollHeight: 200,
-			scrollTop: 100,
-		});
+	it("waits for a new scroll after a failed load", async () => {
+		const element = createScrollElement();
 		const failure = new Error("load failed");
+		const onLoadMore = vi
+			.fn()
+			.mockRejectedValueOnce(failure)
+			.mockResolvedValue(undefined);
 		const onError = vi.fn();
-		let tried = false;
-		const infinite = useInfiniteScroll(
-			element,
-			() => {
-				tried = true;
-				return Promise.reject(failure);
-			},
-			{
-				canLoadMore: () => !tried,
-				interval: 0,
-				onError,
+		const infinite = useInfiniteScroll(element, onLoadMore, {
+			canLoadMore: () => onLoadMore.mock.calls.length < 2,
+			onError,
+			window: new FakeWindow(),
+		});
+
+		latestObserver().emit(element, true);
+		await vi.advanceTimersByTimeAsync(200);
+
+		expect(onLoadMore).toHaveBeenCalledOnce();
+		expect(infinite.error.value).toBe(failure);
+		expect(infinite.isLoading.value).toBe(false);
+		expect(onError).toHaveBeenCalledExactlyOnceWith(failure);
+
+		element.dispatchEvent(new Event("scroll"));
+		await vi.advanceTimersByTimeAsync(100);
+		expect(onLoadMore).toHaveBeenCalledTimes(2);
+		expect(infinite.error.value).toBeUndefined();
+		infinite.stop();
+	});
+
+	it("rechecks once after the interval if reset follows a failure", async () => {
+		const element = createScrollElement();
+		const failure = new Error("offline");
+		const onLoadMore = vi.fn(() => {
+			throw failure;
+		});
+		const infinite = useInfiniteScroll(element, onLoadMore, {
+			canLoadMore: () => onLoadMore.mock.calls.length < 3,
+			onError: vi.fn(),
+			window: new FakeWindow(),
+		});
+
+		latestObserver().emit(element, true);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(infinite.error.value).toBe(failure);
+		expect(infinite.isLoading.value).toBe(false);
+
+		infinite.reset();
+		infinite.reset();
+		await vi.advanceTimersByTimeAsync(99);
+		expect(onLoadMore).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(onLoadMore).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(onLoadMore).toHaveBeenCalledTimes(2);
+		infinite.stop();
+	});
+
+	it.each([0, 150])(
+		"ignores scrolls during a failed load (throttle %i)",
+		async (throttle) => {
+			const element = createScrollElement();
+			let reject!: (error: Error) => void;
+			const pending = new Promise<void>((_, fail) => {
+				reject = fail;
+			});
+			const onLoadMore = vi.fn(() => pending);
+			const infinite = useInfiniteScroll(element, onLoadMore, {
+				canLoadMore: () => onLoadMore.mock.calls.length < 2,
+				onError: vi.fn(),
+				throttle,
 				window: new FakeWindow(),
+			});
+
+			latestObserver().emit(element, true);
+			await Promise.resolve();
+			element.dispatchEvent(new Event("scroll"));
+			element.dispatchEvent(new Event("scroll"));
+			reject(new Error("offline"));
+			await vi.advanceTimersByTimeAsync(200);
+			expect(onLoadMore).toHaveBeenCalledOnce();
+			infinite.stop();
+		},
+	);
+
+	it("loads a replacement target when the previous target's load fails", async () => {
+		const target = signal(createScrollElement());
+		let reject!: (error: Error) => void;
+		const first = new Promise<void>((_, fail) => {
+			reject = fail;
+		});
+		const onLoadMore = vi.fn().mockReturnValueOnce(first);
+		const infinite = useInfiniteScroll(target, onLoadMore, {
+			canLoadMore: () => onLoadMore.mock.calls.length < 2,
+			onError: vi.fn(),
+			window: new FakeWindow(),
+		});
+
+		latestObserver().emit(target.value, true);
+		await Promise.resolve();
+		target.value = createScrollElement();
+		latestObserver().emit(target.value, true);
+		reject(new Error("old target"));
+		await vi.advanceTimersByTimeAsync(100);
+
+		expect(onLoadMore).toHaveBeenCalledTimes(2);
+		expect(infinite.error.value).toBeUndefined();
+		infinite.stop();
+	});
+
+	it("does not carry a queued reset across a failed load", async () => {
+		const element = createScrollElement();
+		const onLoadMore = vi.fn(() => {
+			throw new Error("offline");
+		});
+		const infinite = useInfiniteScroll(element, onLoadMore, {
+			canLoadMore: () => onLoadMore.mock.calls.length < 2,
+			onError: vi.fn(),
+			window: new FakeWindow(),
+		});
+		latestObserver().emit(element, true);
+		infinite.reset();
+		await vi.advanceTimersByTimeAsync(200);
+		expect(onLoadMore).toHaveBeenCalledOnce();
+		infinite.stop();
+	});
+
+	it("does not retry when canLoadMore observes the end of a failed load", async () => {
+		const element = createScrollElement();
+		const onLoadMore = vi.fn().mockRejectedValue(new Error("offline"));
+		let infinite: ReturnType<typeof useInfiniteScroll> | undefined;
+		infinite = useInfiniteScroll(element, onLoadMore, {
+			canLoadMore: () =>
+				!infinite?.isLoading.value && onLoadMore.mock.calls.length < 3,
+			onError: vi.fn(),
+			window: new FakeWindow(),
+		});
+
+		latestObserver().emit(element, true);
+		await vi.advanceTimersByTimeAsync(300);
+		expect(onLoadMore).toHaveBeenCalledOnce();
+		infinite.stop();
+	});
+
+	it("waits for both the interval and a successful load before filling the container", async () => {
+		const element = createScrollElement();
+		let finish!: () => void;
+		const pending = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		const onLoadMore = vi.fn().mockReturnValueOnce(pending);
+		const infinite = useInfiniteScroll(element, onLoadMore, {
+			canLoadMore: () => onLoadMore.mock.calls.length < 3,
+			window: new FakeWindow(),
+		});
+
+		latestObserver().emit(element, true);
+		await vi.advanceTimersByTimeAsync(150);
+		expect(onLoadMore).toHaveBeenCalledOnce();
+		finish();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(onLoadMore).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(99);
+		expect(onLoadMore).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(onLoadMore).toHaveBeenCalledTimes(3);
+		infinite.stop();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("does not start a queued load after stop", async () => {
+		const element = createScrollElement();
+		const onLoadMore = vi.fn();
+		const infinite = useInfiniteScroll(element, onLoadMore, {
+			window: new FakeWindow(),
+		});
+
+		latestObserver().emit(element, true);
+		infinite.stop();
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(onLoadMore).not.toHaveBeenCalled();
+		expect(infinite.isLoading.value).toBe(false);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("prevents a second load from a synchronous loading watcher", async () => {
+		const element = createScrollElement();
+		const onLoadMore = vi.fn();
+		const infinite = useInfiniteScroll(element, onLoadMore, {
+			canLoadMore: () => onLoadMore.mock.calls.length === 0,
+			window: new FakeWindow(),
+		});
+		const stop = watch(
+			infinite.isLoading,
+			(loading) => {
+				if (loading) element.dispatchEvent(new Event("scroll"));
 			},
+			{ flush: "sync" },
 		);
 
 		latestObserver().emit(element, true);
-		await flushAsync();
-
-		expect(infinite.error.value).toBe(failure);
-		expect(infinite.isLoading.value).toBe(false);
-		expect(onError).toHaveBeenCalledWith(failure);
-
+		await vi.advanceTimersByTimeAsync(0);
+		stop();
 		infinite.stop();
+
+		expect(onLoadMore).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
 	});
+
+	it.each(["throws", "rejects"])(
+		"preserves the load error when onError %s",
+		async (mode) => {
+			const element = createScrollElement();
+			const failure = new Error("load failed");
+			const callbackError = new Error("onError failed");
+			const report = vi.fn();
+			vi.stubGlobal("reportError", report);
+			const onLoadMore = vi.fn().mockRejectedValue(failure);
+			const infinite = useInfiniteScroll(element, onLoadMore, {
+				canLoadMore: () => onLoadMore.mock.calls.length < 2,
+				onError: () => {
+					if (mode === "throws") throw callbackError;
+					return Promise.reject(callbackError);
+				},
+				window: new FakeWindow(),
+			});
+
+			latestObserver().emit(element, true);
+			await vi.advanceTimersByTimeAsync(100);
+
+			expect(infinite.error.value).toBe(failure);
+			expect(infinite.isLoading.value).toBe(false);
+			expect(report).toHaveBeenCalledExactlyOnceWith(callbackError);
+			infinite.stop();
+		},
+	);
 
 	it("does not use the global IntersectionObserver when window is null", async () => {
 		const element = createScrollElement({

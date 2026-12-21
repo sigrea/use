@@ -52,13 +52,9 @@ function createDirections(): UseInfiniteScrollDirections {
 function defaultOnError(error: unknown): void {
 	if (typeof globalThis.reportError === "function") {
 		globalThis.reportError(error);
+	} else {
+		console.error(error);
 	}
-}
-
-function wait(delay: number): Promise<void> {
-	return new Promise((resolve) => {
-		setTimeout(resolve, Math.max(0, delay));
-	});
 }
 
 function isWindowTarget(value: EventTarget): value is Window {
@@ -191,7 +187,11 @@ export function useInfiniteScroll<
 	const arrivedState = signal(createArrivedState());
 	const directions = signal(createDirections());
 	let stopped = false;
-	let loadPromise: Promise<void> | undefined;
+	let intervalTimer: ReturnType<typeof setTimeout> | undefined;
+	let checkAfterInterval = false;
+	let loadPending = false;
+	// A failed load invalidates checks queued before it failed.
+	let retryGeneration = 0;
 	let scrollEndTimer: ReturnType<typeof setTimeout> | undefined;
 	let stopWatch: () => void = () => {};
 
@@ -308,68 +308,89 @@ export function useInfiniteScroll<
 			: element.scrollWidth <= element.clientWidth;
 	}
 
+	async function notifyError(cause: unknown): Promise<void> {
+		error.value = cause;
+		return onError(cause);
+	}
+
 	function canLoad(element: ScrollableElement): boolean {
 		try {
 			return canLoadMore(element as HTMLElement | SVGElement);
-		} catch (caughtError) {
-			error.value = caughtError;
-			onError(caughtError);
+		} catch (cause) {
+			notifyError(cause).catch(defaultOnError);
 			return false;
 		}
 	}
 
-	function startLoadMore(): void {
-		if (stopped || loadPromise !== undefined) {
+	function finishInterval(): void {
+		intervalTimer = undefined;
+		if (checkAfterInterval) {
+			checkAfterInterval = false;
+			isLoading.value = false;
+			reset();
+		}
+	}
+
+	async function loadMore(element: ScrollableElement): Promise<void> {
+		if (stopped || loadPending) {
 			return;
 		}
 
-		error.value = undefined;
-		isLoading.value = true;
-		const currentPromise = Promise.all([
-			Promise.resolve().then(() => onLoadMore(state)),
-			wait(interval),
-		])
-			.catch((caughtError) => {
-				error.value = caughtError;
-				onError(caughtError);
-			})
-			.then(() => {});
-		loadPromise = currentPromise;
-
-		currentPromise.finally(() => {
-			if (loadPromise !== currentPromise) {
+		// Keep the guard through synchronous watchers of both loading and error.
+		loadPending = true;
+		try {
+			isLoading.value = true;
+			error.value = undefined;
+			await Promise.resolve();
+			if (stopped) {
 				return;
 			}
 
-			loadPromise = undefined;
+			intervalTimer = setTimeout(finishInterval, Math.max(0, interval));
+			await onLoadMore(state);
+		} catch (cause) {
+			retryGeneration += 1;
+			notifyError(cause).catch(defaultOnError);
 			isLoading.value = false;
-			if (!stopped) {
-				void nextTick().then(checkAndLoad);
+			if (!stopped && getCurrentTarget()?.element !== element) {
+				reset();
 			}
-		});
+			return;
+		} finally {
+			loadPending = false;
+		}
+
+		if (!stopped) {
+			checkAfterInterval = true;
+			if (intervalTimer === undefined) {
+				finishInterval();
+			}
+		}
 	}
 
-	function checkAndLoad(): void {
-		const current = getCurrentTarget();
-
-		measure();
-
-		if (
-			stopped ||
-			current === undefined ||
-			!visibility.isVisible.value ||
-			!canLoad(current.element) ||
-			loadPromise !== undefined
-		) {
+	function checkAndLoad(generation = retryGeneration): void {
+		if (stopped || loadPending || generation !== retryGeneration) {
+			return;
+		}
+		if (intervalTimer !== undefined) {
+			// A retry requested after a failure still respects the minimum interval.
+			checkAfterInterval = true;
 			return;
 		}
 
-		if (arrivedState.value[direction] || hasRoomForMore(current.element)) {
-			startLoadMore();
+		const current = getCurrentTarget();
+		measure();
+		if (
+			current !== undefined &&
+			visibility.isVisible.value &&
+			canLoad(current.element) &&
+			(arrivedState.value[direction] || hasRoomForMore(current.element))
+		) {
+			loadMore(current.element).catch(defaultOnError);
 		}
 	}
 
-	function handleScroll(event: Event): void {
+	function handleScroll(event: Event, generation = retryGeneration): void {
 		if (stopped) {
 			return;
 		}
@@ -378,19 +399,11 @@ export function useInfiniteScroll<
 		isScrolling.value = true;
 		scheduleScrollEnd(event);
 		onScroll?.(event);
-		checkAndLoad();
+		checkAndLoad(generation);
 	}
 
 	const throttledScroll =
-		throttle > 0
-			? useThrottleFn(
-					(event: Event) => {
-						handleScroll(event);
-					},
-					throttle,
-					true,
-				)
-			: undefined;
+		throttle > 0 ? useThrottleFn(handleScroll, throttle, true) : undefined;
 	const scrollListener = listen(
 		target as MaybeTarget<EventTarget | null | undefined>,
 		"scroll",
@@ -400,7 +413,7 @@ export function useInfiniteScroll<
 				return;
 			}
 
-			void throttledScroll(event);
+			throttledScroll(event, retryGeneration).catch(defaultOnError);
 		},
 		eventListenerOptions,
 	);
@@ -427,7 +440,10 @@ export function useInfiniteScroll<
 	);
 
 	function reset(): void {
-		void nextTick().then(checkAndLoad);
+		if (!stopped) {
+			const generation = retryGeneration;
+			nextTick(() => checkAndLoad(generation)).catch(defaultOnError);
+		}
 	}
 
 	function stop(): void {
@@ -436,11 +452,14 @@ export function useInfiniteScroll<
 		}
 
 		stopped = true;
+		clearTimeout(intervalTimer);
+		intervalTimer = undefined;
 		stopWatch();
 		scrollListener();
 		scrollEndListener();
 		visibility.stop();
 		clearScrollEndTimer();
+		isLoading.value = false;
 	}
 
 	tryOnScopeDispose(stop);
