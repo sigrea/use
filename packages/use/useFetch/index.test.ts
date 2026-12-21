@@ -1,6 +1,15 @@
 // @vitest-environment node
 
-import { disposeTrackedMolecules, signal } from "@sigrea/core";
+import {
+	disposeMolecule,
+	disposeTrackedMolecules,
+	molecule,
+	mountMolecule,
+	nextTick,
+	signal,
+	unmountMolecule,
+	watch,
+} from "@sigrea/core";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type { UseFetchFetch } from "../types";
@@ -670,6 +679,223 @@ describe("useFetch", () => {
 
 		expect(fetch).toHaveBeenCalledOnce();
 		expect(request.data.value).toBe("two");
+	});
+
+	it("coalesces the first request with same-turn source changes", async () => {
+		const fetch = vi.fn<UseFetchFetch>(async () => createTextResponse("ok"));
+		const url = signal("one");
+		const payload = signal({ count: 1 });
+		const refetch = signal(false);
+		const request = useFetch(url, { fetch, refetch }).post(payload);
+
+		url.value = "two";
+		payload.value = { count: 2 };
+		refetch.value = true;
+		await request;
+		await nextTick();
+
+		expect(fetch).toHaveBeenCalledExactlyOnceWith(
+			"two",
+			expect.objectContaining({ method: "POST", body: '{"count":2}' }),
+		);
+		url.value = "three";
+		payload.value = { count: 3 };
+		await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+		expect(fetch).toHaveBeenLastCalledWith(
+			"three",
+			expect.objectContaining({ body: '{"count":3}' }),
+		);
+		request.stop();
+	});
+
+	it("lets manual execution replace a queued automatic request", async () => {
+		const fetch = vi.fn<UseFetchFetch>(async () => createTextResponse("ok"));
+		const url = signal("one");
+		const request = useFetch(url, { fetch, immediate: false, refetch: true });
+
+		url.value = "two";
+		await request.execute();
+		await nextTick();
+		expect(fetch).toHaveBeenCalledExactlyOnceWith("two", expect.anything());
+
+		url.value = "three";
+		await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+		request.stop();
+	});
+
+	it("cancels automatic fetch on unmount and resumes it on remount", async () => {
+		const stale = deferred<string>();
+		const fetch = vi
+			.fn<UseFetchFetch>(async () => createTextResponse("fresh"))
+			.mockImplementationOnce(async () =>
+				createTextResponse(await stale.promise),
+			);
+		const url = signal("one");
+		const create = molecule(() => ({
+			request: useFetch(url, { fetch, refetch: true }),
+		}));
+		const instance = create();
+
+		try {
+			await nextTick();
+			expect(fetch).not.toHaveBeenCalled();
+
+			mountMolecule(instance);
+			await nextTick();
+			expect(fetch).toHaveBeenCalledExactlyOnceWith("one", expect.anything());
+			const requestSignal = fetch.mock.calls[0][1]?.signal;
+
+			unmountMolecule(instance);
+			stale.resolve("stale");
+			url.value = "two";
+			await instance.request;
+			expect(requestSignal?.aborted).toBe(true);
+			expect(instance.request.data.value).toBeNull();
+			expect(fetch).toHaveBeenCalledOnce();
+
+			mountMolecule(instance);
+			await vi.waitFor(() => expect(instance.request.data.value).toBe("fresh"));
+			expect(fetch).toHaveBeenCalledTimes(2);
+			expect(fetch).toHaveBeenLastCalledWith("two", expect.anything());
+		} finally {
+			stale.resolve("stale");
+			disposeMolecule(instance);
+		}
+	});
+
+	it("keeps a manual request active when its molecule unmounts", async () => {
+		const result = deferred<string>();
+		const fetch = vi.fn<UseFetchFetch>(async () =>
+			createTextResponse(await result.promise),
+		);
+		const create = molecule(() => ({ request: useFetch("one", { fetch }) }));
+		const instance = create();
+
+		try {
+			mountMolecule(instance);
+			const complete = instance.request.execute();
+			unmountMolecule(instance);
+			const requestSignal = fetch.mock.calls[0][1]?.signal;
+			expect(requestSignal?.aborted).toBe(false);
+			mountMolecule(instance);
+			await nextTick();
+			expect(requestSignal?.aborted).toBe(false);
+			result.resolve("manual");
+			await complete;
+			expect(fetch).toHaveBeenCalledOnce();
+			expect(instance.request.data.value).toBe("manual");
+		} finally {
+			result.resolve("manual");
+			disposeMolecule(instance);
+		}
+	});
+
+	it("settles an awaited automatic request canceled before it starts", async () => {
+		const fetch = vi.fn<UseFetchFetch>(async () => createTextResponse("ok"));
+		const create = molecule(() => ({ request: useFetch("one", { fetch }) }));
+		const instance = create();
+		try {
+			mountMolecule(instance);
+			const result = instance.request.then((request) => request.data.value);
+			unmountMolecule(instance);
+			await expect(result).resolves.toBeNull();
+			expect(fetch).not.toHaveBeenCalled();
+		} finally {
+			disposeMolecule(instance);
+		}
+	});
+
+	it("retains ownership when beforeFetch provides an external signal", async () => {
+		const external = new AbortController();
+		const fetch = abortableFetch();
+		const request = useFetch("one", {
+			fetch,
+			immediate: false,
+			beforeFetch: () => ({ options: { signal: external.signal } }),
+		});
+		try {
+			const complete = request.execute();
+			await nextTick();
+			const requestSignal = fetch.mock.calls[0][1]?.signal;
+			request.abort("caller reason");
+			await expect(complete).resolves.toBeNull();
+			expect(requestSignal?.reason).toBe("caller reason");
+			expect(external.signal.aborted).toBe(false);
+		} finally {
+			request.stop();
+		}
+	});
+
+	it("preserves the response when a notification callback throws", async () => {
+		const failure = new Error("notification failed");
+		const reportCallback = vi
+			.spyOn(console, "error")
+			.mockImplementation(() => {});
+		const finalize = vi.fn();
+		const reportError = vi.fn();
+		const request = useFetch("one", {
+			fetch: async () => createTextResponse("ok"),
+			immediate: false,
+			onFetchError: reportError,
+		});
+		request.onFetchResponse(() => {
+			throw failure;
+		});
+		request.onFetchFinally(finalize);
+
+		await expect(request.execute()).resolves.toBeInstanceOf(Response);
+		expect(request.data.value).toBe("ok");
+		expect(request.error.value).toBeNull();
+		expect(request.isFetching.value).toBe(false);
+		expect(reportError).not.toHaveBeenCalled();
+		expect(finalize).toHaveBeenCalledOnce();
+		expect(reportCallback).toHaveBeenCalledWith(
+			"useFetch callback failed",
+			failure,
+		);
+		await expect(request.execute(true)).rejects.toBe(failure);
+		expect(reportCallback).toHaveBeenCalledOnce();
+	});
+
+	it("waits for the response notification before finishing", async () => {
+		const callback = deferred<void>();
+		const received = deferred<void>();
+		const request = useFetch("one", {
+			fetch: async () => createTextResponse("ok"),
+		});
+		request.onFetchResponse(async () => {
+			received.resolve();
+			await callback.promise;
+		});
+
+		await received.promise;
+		expect(request.isFinished.value).toBe(false);
+		callback.resolve();
+		await request;
+		expect(request.isFinished.value).toBe(true);
+	});
+
+	it("settles reentrant stop before resolving the request inputs", async () => {
+		const fetch = vi.fn<UseFetchFetch>(async () => createTextResponse("ok"));
+		const beforeFetch = vi.fn();
+		const request = useFetch("one", { fetch, beforeFetch, immediate: false });
+		const stopWatch = watch(
+			request.isFetching,
+			(fetching) => {
+				if (fetching) {
+					request.stop();
+				}
+			},
+			{ flush: "sync" },
+		);
+		try {
+			await expect(request.execute()).resolves.toBeNull();
+			expect(request.isFinished.value).toBe(true);
+			expect(beforeFetch).not.toHaveBeenCalled();
+			expect(fetch).not.toHaveBeenCalled();
+		} finally {
+			stopWatch();
+		}
 	});
 
 	it("does not fall back to global fetch when window is null", async () => {

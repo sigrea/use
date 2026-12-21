@@ -16,8 +16,10 @@ request.isFetching.value;
 request.error.value;
 ```
 
-The request starts after creation by default. The return value is thenable, so
-`await useFetch(url).json()` waits for the current request to finish.
+The request starts after creation by default. In molecule setup, automatic
+requests start on mount. The return value is thenable, so
+`await useFetch(url).json()` waits for the request to finish. Use `execute()`
+to run the request before mount, for example during server rendering.
 
 ## Manual Execution
 
@@ -32,6 +34,8 @@ await request.execute();
 Use `execute(true)` when the caller should receive fetch, parsing, or HTTP
 errors as thrown errors. Without that flag, errors are stored in `error` and the
 promise resolves with `null`.
+Errors from response, error, and finally listeners are reported separately.
+They propagate to `execute(true)` without changing the request's result state.
 
 ## Request Hooks
 
@@ -102,8 +106,12 @@ request.stop();
 `abort()` cancels the current request when an `AbortController` is available.
 `timeout` aborts the request after the configured milliseconds.
 
-When `refetch` is true, reactive URL and payload values trigger a new request.
-`stop()` aborts the current request and stops future reactive refetches.
+When `refetch` is true, changes to the URL or payload queue one request with the
+latest values. Calling `execute()` replaces a queued automatic request.
+Unmount cancels automatic requests started by a molecule and pauses reactive
+refetches. With `immediate: true`, a new mount starts a request unless a manual
+request is already running. `stop()` cancels the current request and disables
+future requests. Disposing the molecule also stops the request.
 
 ## SSR
 
