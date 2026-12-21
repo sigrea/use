@@ -57,3 +57,8 @@ await hook.trigger(2);
 ```
 
 Disposing a Sigrea scope removes registrations made in that scope.
+
+A listener that throws stops dispatch immediately. Any earlier listeners
+that later reject still report their errors. Otherwise, `trigger()` returns
+a promise for the results in registration order. It rejects as soon as any
+listener rejects.

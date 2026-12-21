@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { createScope, disposeScope, runWithScope } from "@sigrea/core";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { createEventHook } from "./index";
 
@@ -51,6 +51,30 @@ describe("createEventHook", () => {
 		});
 
 		expect(() => hook.trigger("ready")).toThrow("failed");
+	});
+
+	it("reports earlier rejections when a listener throws synchronously", async () => {
+		const hook = createEventHook<void>();
+		const asyncError = new Error("earlier");
+		const syncError = new Error("later");
+		const report = vi.fn();
+		const skipped = vi.fn();
+		vi.stubGlobal("reportError", report);
+		try {
+			hook.on(() => Promise.reject(asyncError));
+			hook.on(() => {
+				throw syncError;
+			});
+			hook.on(skipped);
+
+			expect(() => hook.trigger()).toThrow(syncError);
+			expect(skipped).not.toHaveBeenCalled();
+			await vi.waitFor(() =>
+				expect(report).toHaveBeenCalledExactlyOnceWith(asyncError),
+			);
+		} finally {
+			vi.unstubAllGlobals();
+		}
 	});
 
 	it("registers the same listener once", async () => {
