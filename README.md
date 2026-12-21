@@ -11,8 +11,6 @@ that should not depend on Vue, React, or a template runtime.
   can be cleaned up through Sigrea scopes.
 - **SSR-safe imports.** Browser-dependent helpers avoid touching browser
   globals during module import.
-- **Tree-shakable package.** ESM and CJS entrypoints are generated from the
-  same TypeScript source.
 
 ## Table of Contents
 
@@ -27,14 +25,12 @@ that should not depend on Vue, React, or a template runtime.
 
 ## Install
 
+This package ships as ESM and requires Node.js 26 or later and
+[`@sigrea/core`](https://www.npmjs.com/package/@sigrea/core) 0.8.
+
 ```bash
 npm install @sigrea/use @sigrea/core
 ```
-
-[`@sigrea/core`](https://www.npmjs.com/package/@sigrea/core) is a peer
-dependency.
-
-Requires Node.js 24 or later.
 
 ## Quick Start
 
@@ -103,8 +99,6 @@ reported through the core handler. Configure the handler once in the application
 entry point or test setup before creating scoped utilities.
 
 ## Development
-
-This package supports Node.js 24 or later.
 
 See [CONTRIBUTING.md](https://github.com/sigrea/use/blob/main/CONTRIBUTING.md)
 for development and release commands.
