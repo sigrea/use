@@ -4,6 +4,7 @@ import {
 	disposeTrackedMolecules,
 	runWithScope,
 	signal,
+	watch,
 } from "@sigrea/core";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -12,6 +13,7 @@ import { useConfirmDialog } from "./index";
 describe("useConfirmDialog", () => {
 	afterEach(() => {
 		disposeTrackedMolecules();
+		vi.unstubAllGlobals();
 	});
 
 	it("starts closed with internal state", () => {
@@ -159,6 +161,67 @@ describe("useConfirmDialog", () => {
 			data: "accepted",
 			isCanceled: false,
 		});
+	});
+
+	it.each(["confirm", "cancel"] as const)(
+		"keeps the next dialog pending when a watcher reopens it during %s",
+		async (action) => {
+			const dialog = useConfirmDialog<unknown, string, string>();
+			const first = dialog.open();
+			let second: ReturnType<typeof dialog.open> | undefined;
+			const stop = watch(
+				dialog.isOpen,
+				(open) => {
+					if (!open) {
+						second = dialog.open();
+					}
+				},
+				{ flush: "sync" },
+			);
+
+			dialog[action]("first");
+			stop();
+
+			expect(dialog.isOpen.value).toBe(true);
+			await expect(first).resolves.toEqual({
+				data: "first",
+				isCanceled: action === "cancel",
+			});
+			dialog.confirm("second");
+			await expect(second).resolves.toEqual({
+				data: "second",
+				isCanceled: false,
+			});
+		},
+	);
+
+	it("reports rejected hooks without changing the answer", async () => {
+		const report = vi.fn();
+		vi.stubGlobal("reportError", report);
+		const dialog = useConfirmDialog<unknown, string, string>();
+		const openError = new Error("open");
+		const confirmError = new Error("confirm");
+		const cancelError = new Error("cancel");
+		const secondError = new Error("another confirm");
+		const subscription = dialog.onOpen(() => Promise.reject(openError));
+		dialog.onConfirm(() => Promise.reject(confirmError));
+		dialog.onConfirm(() => Promise.reject(secondError));
+		dialog.onCancel(() => Promise.reject(cancelError));
+
+		const first = dialog.open();
+		subscription.off();
+		dialog.confirm("yes");
+		const second = dialog.open();
+		dialog.cancel("no");
+
+		await expect(first).resolves.toEqual({ data: "yes", isCanceled: false });
+		await expect(second).resolves.toEqual({ data: "no", isCanceled: true });
+		expect(report.mock.calls).toEqual([
+			[openError],
+			[confirmError],
+			[secondError],
+			[cancelError],
+		]);
 	});
 
 	it("settles pending promises before synchronous hook errors", async () => {

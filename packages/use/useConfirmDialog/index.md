@@ -65,3 +65,10 @@ dialog.cancel({ reason: "dismissed" });
 
 Calling `open()` while a previous confirmation is still pending resolves the
 previous promise as canceled before creating the new one.
+
+`confirm()` and `cancel()` settle the current answer before a watcher can
+open another dialog in response to `isOpen` becoming false.
+
+Listeners run synchronously. If a listener returns a promise, the dialog
+reports any rejection through `reportError` (or `console.error` when unavailable).
+The answer does not wait for listeners to finish.

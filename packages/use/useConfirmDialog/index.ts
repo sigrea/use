@@ -1,7 +1,7 @@
 import { readonly, signal } from "@sigrea/core";
 import type { Signal } from "@sigrea/core";
 
-import { createEventHook } from "../createEventHook";
+import { createEventNotifier } from "../createEventHook";
 import type { UseConfirmDialogResult, UseConfirmDialogReturn } from "../types";
 
 export function useConfirmDialog<
@@ -11,50 +11,40 @@ export function useConfirmDialog<
 >(
 	isOpen: Signal<boolean> = signal(false),
 ): UseConfirmDialogReturn<OpenData, ConfirmData, CancelData> {
-	const openHook = createEventHook<[OpenData | undefined]>();
-	const confirmHook = createEventHook<[ConfirmData | undefined]>();
-	const cancelHook = createEventHook<[CancelData | undefined]>();
-	let resolvePromise:
-		| ((result: UseConfirmDialogResult<ConfirmData, CancelData>) => void)
-		| undefined;
+	const openHook = createEventNotifier<[OpenData | undefined]>();
+	const confirmHook = createEventNotifier<[ConfirmData | undefined]>();
+	const cancelHook = createEventNotifier<[CancelData | undefined]>();
+	type Result = UseConfirmDialogResult<ConfirmData, CancelData>;
+	let resolvePending: ((result: Result) => void) | undefined;
 
 	const open = (data?: OpenData) => {
-		resolvePromise?.({
-			isCanceled: true,
+		resolvePending?.({ isCanceled: true });
+		const promise = new Promise<Result>((resolve) => {
+			resolvePending = resolve;
 		});
-		resolvePromise = undefined;
-
-		const promise = new Promise<
-			UseConfirmDialogResult<ConfirmData, CancelData>
-		>((resolve) => {
-			resolvePromise = resolve;
-		});
-		openHook.trigger(data);
-		if (resolvePromise !== undefined) {
+		openHook.notify(data);
+		if (resolvePending !== undefined) {
 			isOpen.value = true;
 		}
 
 		return promise;
 	};
 
-	const confirm = (data?: ConfirmData) => {
+	const close = (result: Result) => {
+		// A synchronous watcher can open the next dialog as soon as isOpen changes.
+		resolvePending?.(result);
+		resolvePending = undefined;
 		isOpen.value = false;
-		resolvePromise?.({
-			data,
-			isCanceled: false,
-		});
-		resolvePromise = undefined;
-		confirmHook.trigger(data);
+	};
+
+	const confirm = (data?: ConfirmData) => {
+		close({ data, isCanceled: false });
+		confirmHook.notify(data);
 	};
 
 	const cancel = (data?: CancelData) => {
-		isOpen.value = false;
-		resolvePromise?.({
-			data,
-			isCanceled: true,
-		});
-		resolvePromise = undefined;
-		cancelHook.trigger(data);
+		close({ data, isCanceled: true });
+		cancelHook.notify(data);
 	};
 
 	return {
