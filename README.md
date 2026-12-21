@@ -11,8 +11,6 @@ that should not depend on Vue, React, or a template runtime.
   can be cleaned up through Sigrea scopes.
 - **SSR-safe imports.** Browser-dependent helpers avoid touching browser
   globals during module import.
-- **Tree-shakable package.** ESM and CJS entrypoints are generated from the
-  same TypeScript source.
 
 ## Table of Contents
 
