@@ -42,6 +42,7 @@ interface RequestState {
 
 interface Execution {
 	automatic: boolean;
+	errors: unknown[];
 	controller?: AbortController;
 	detachAbort?: () => void;
 	timer?: ReturnType<typeof setTimeout>;
@@ -373,16 +374,15 @@ export function useFetch<
 	};
 	const abort = (reason?: unknown) => active?.controller?.abort(reason);
 
-	const runRequest = async (
-		automatic: boolean,
-		throwOnFailed = false,
+	const dispatch = async (
+		run: Execution,
+		throwOnFailed: boolean,
 	): Promise<Response | null> => {
 		if (stopped) {
 			return null;
 		}
 
 		const previous = active;
-		const run: Execution = { automatic };
 		const request = { ...config };
 		active = run;
 		const isCurrent = () => active === run;
@@ -390,7 +390,6 @@ export function useFetch<
 		let fetchResponse: Response | null = null;
 		let responseData: unknown = null;
 		let outcome: FetchOutcome | undefined;
-		const callbackErrors: unknown[] = [];
 		let canceled = false;
 		try {
 			if (previous !== undefined) {
@@ -557,7 +556,7 @@ export function useFetch<
 						responseData = nextContext.data;
 					}
 				} catch (error) {
-					callbackErrors.push(error);
+					run.errors.push(error);
 				}
 			}
 			if (isCurrent()) {
@@ -570,7 +569,7 @@ export function useFetch<
 				}
 			}
 			if (throwOnFailed) {
-				throw nextError;
+				run.errors.unshift(nextError);
 			}
 			return null;
 		} finally {
@@ -583,7 +582,7 @@ export function useFetch<
 						await errorEvent.trigger(outcome.error);
 					}
 				} catch (error) {
-					callbackErrors.push(error);
+					run.errors.push(error);
 				}
 			}
 			if (isCurrent()) {
@@ -592,23 +591,26 @@ export function useFetch<
 				try {
 					await finallyEvent.trigger();
 				} catch (error) {
-					callbackErrors.push(error);
+					run.errors.push(error);
 				}
-			}
-			if (callbackErrors.length > 0) {
-				if (throwOnFailed && outcome && "error" in outcome) {
-					callbackErrors.unshift(outcome.error);
-				}
-				const error =
-					callbackErrors.length === 1
-						? callbackErrors[0]
-						: new AggregateError(callbackErrors, "Fetch callbacks failed");
-				if (throwOnFailed) {
-					throw error;
-				}
-				reportCallbackError(error);
 			}
 		}
+	};
+	const runRequest = async (automatic: boolean, throwOnFailed = false) => {
+		const run: Execution = { automatic, errors: [] };
+		const response = await dispatch(run, throwOnFailed);
+		const { errors } = run;
+		if (errors.length > 0) {
+			const error =
+				errors.length === 1
+					? errors[0]
+					: new AggregateError(errors, "Fetch callbacks failed");
+			if (throwOnFailed) {
+				throw error;
+			}
+			reportCallbackError(error);
+		}
+		return response;
 	};
 	const execute = (throwOnFailed = false) => {
 		queued = undefined;
