@@ -826,6 +826,27 @@ describe("useFetch", () => {
 		}
 	});
 
+	it("preserves the request error when the error hook stops the request and throws", async () => {
+		const networkError = new Error("offline");
+		const hookError = new Error("handler failed");
+		const request = useFetch("one", {
+			immediate: false,
+			fetch: async () => {
+				throw networkError;
+			},
+			onFetchError() {
+				request.stop();
+				throw hookError;
+			},
+		});
+
+		await expect(request.execute(true)).rejects.toMatchObject({
+			name: "AggregateError",
+			errors: [networkError, hookError],
+		});
+		expect(request.error.value).toBeNull();
+	});
+
 	it("preserves the response when a notification callback throws", async () => {
 		const failure = new Error("notification failed");
 		const reportCallback = vi
