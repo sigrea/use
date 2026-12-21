@@ -17,9 +17,10 @@ await bus.emit("ready");
 off();
 ```
 
-Listeners registered inside a Sigrea scope are removed when that scope is
-disposed. Listeners registered outside a scope must be removed with `off()` or
-`reset()`.
+Each handle and Sigrea scope removes its own registration. A function registered
+with `on()` more than once runs once per emit. `bus.off(fn)` removes all of its
+registrations for the key, including any pending `once()` calls. `reset()`
+clears the key.
 
 ## Multiple Arguments
 

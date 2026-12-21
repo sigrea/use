@@ -1,13 +1,12 @@
 import { getCurrentScope, onDispose } from "@sigrea/core";
 
 import type {
-	EventBusEvents,
 	EventBusIdentifier,
 	EventBusListener,
 	EventHookArgs,
 	UseEventBusReturn,
 } from "../types";
-import { events } from "./internal";
+import { type Registrations, events } from "./internal";
 
 const onceListeners = new Map<
 	EventBusIdentifier,
@@ -16,15 +15,15 @@ const onceListeners = new Map<
 
 function getListeners<T>(
 	key: EventBusIdentifier<T>,
-): EventBusEvents<T> | undefined {
-	return events.get(key) as EventBusEvents<T> | undefined;
+): Registrations<T> | undefined {
+	return events.get(key) as Registrations<T> | undefined;
 }
 
 function setListeners<T>(
 	key: EventBusIdentifier<T>,
-	listeners: EventBusEvents<T>,
+	listeners: Registrations<T>,
 ): void {
-	events.set(key, listeners as EventBusEvents);
+	events.set(key, listeners as Registrations);
 }
 
 function getOnceListeners<T>(
@@ -69,8 +68,11 @@ export function useEventBus<T = unknown>(
 	key: EventBusIdentifier<T>,
 ): UseEventBusReturn<T> {
 	const reset = () => {
-		events.delete(key);
-		onceListeners.delete(key);
+		for (const owners of getListeners(key)?.values() ?? []) {
+			for (const dispose of owners) {
+				dispose();
+			}
+		}
 	};
 
 	const off = (listener: EventBusListener<T>) => {
@@ -79,42 +81,49 @@ export function useEventBus<T = unknown>(
 			return;
 		}
 
-		listeners.delete(listener);
-		const onceListenersForKey = getOnceListeners<T>(key);
-		const wrappers = onceListenersForKey?.get(listener);
-		if (wrappers !== undefined) {
-			for (const wrapper of wrappers) {
-				listeners.delete(wrapper);
-			}
-			onceListenersForKey?.delete(listener);
+		for (const dispose of listeners.get(listener) ?? []) {
+			dispose();
 		}
-
-		if (listeners.size === 0) {
-			reset();
+		for (const wrapper of getOnceListeners<T>(key)?.get(listener) ?? []) {
+			for (const dispose of listeners.get(wrapper) ?? []) {
+				dispose();
+			}
 		}
 	};
 
-	const on = (listener: EventBusListener<T>) => {
-		const listeners = getListeners<T>(key) ?? new Set<EventBusListener<T>>();
-		listeners.add(listener);
+	const register = (listener: EventBusListener<T>, onRemove?: () => void) => {
+		const listeners: Registrations<T> = getListeners(key) ?? new Map();
+		const owners = listeners.get(listener) ?? new Set<() => void>();
+		let detach: (() => void) | undefined;
+		const dispose = () => {
+			if (!owners.delete(dispose)) {
+				return;
+			}
+			detach?.();
+			detach = undefined;
+			onRemove?.();
+			if (owners.size === 0) {
+				listeners.delete(listener);
+			}
+			if (listeners.size === 0 && getListeners(key) === listeners) {
+				events.delete(key);
+				onceListeners.delete(key);
+			}
+		};
+		owners.add(dispose);
+		listeners.set(listener, owners);
 		setListeners(key, listeners);
 
-		const offListener = () => {
-			off(listener);
-		};
 		const scope = getCurrentScope();
 		if (scope !== undefined) {
-			onDispose(offListener, scope);
+			detach = onDispose(dispose, scope);
 		}
-
-		return {
-			off: offListener,
-		};
+		return { off: dispose };
 	};
+	const on = (listener: EventBusListener<T>) => register(listener);
 
 	const once = (listener: EventBusListener<T>) => {
 		const onceListener: EventBusListener<T> = (...args) => {
-			removeOnceWrapper(key, listener, onceListener);
 			off(onceListener);
 			return listener(...args);
 		};
@@ -123,14 +132,9 @@ export function useEventBus<T = unknown>(
 		wrappers.add(onceListener);
 		listeners.set(listener, wrappers);
 
-		const handle = on(onceListener);
-
-		return {
-			off: () => {
-				removeOnceWrapper(key, listener, onceListener);
-				handle.off();
-			},
-		};
+		return register(onceListener, () =>
+			removeOnceWrapper(key, listener, onceListener),
+		);
 	};
 
 	const emit = (...args: EventHookArgs<T>) => {
@@ -139,7 +143,7 @@ export function useEventBus<T = unknown>(
 			return Promise.resolve([]);
 		}
 
-		const snapshot = Array.from(listeners);
+		const snapshot = Array.from(listeners.keys());
 		return Promise.all(snapshot.map((listener) => listener(...args)));
 	};
 

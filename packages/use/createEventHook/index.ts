@@ -9,22 +9,38 @@ import type {
 } from "../types";
 
 export function createEventHook<T = unknown>(): EventHookReturn<T> {
-	const fns = new Set<EventHookCallback<T>>();
+	const registrations = new Map<EventHookCallback<T>, Set<() => void>>();
 
 	const off: EventHookOff<T> = (fn) => {
-		fns.delete(fn);
+		for (const dispose of registrations.get(fn) ?? []) {
+			dispose();
+		}
 	};
 
 	const clear = () => {
-		fns.clear();
+		for (const fn of registrations.keys()) {
+			off(fn);
+		}
 	};
 
 	const on: EventHookOn<T> = (fn) => {
-		fns.add(fn);
-		const offFn = () => off(fn);
+		const owners = registrations.get(fn) ?? new Set<() => void>();
+		let detach: (() => void) | undefined;
+		const offFn = () => {
+			if (!owners.delete(offFn)) {
+				return;
+			}
+			detach?.();
+			detach = undefined;
+			if (owners.size === 0) {
+				registrations.delete(fn);
+			}
+		};
+		owners.add(offFn);
+		registrations.set(fn, owners);
 		const scope = getCurrentScope();
 		if (scope !== undefined) {
-			onDispose(offFn, scope);
+			detach = onDispose(offFn, scope);
 		}
 
 		return {
@@ -33,7 +49,9 @@ export function createEventHook<T = unknown>(): EventHookReturn<T> {
 	};
 
 	const trigger: EventHookTrigger<T> = (...args) => {
-		return Promise.all(Array.from(fns).map((fn) => fn(...args)));
+		return Promise.all(
+			Array.from(registrations.keys()).map((fn) => fn(...args)),
+		);
 	};
 
 	return {
