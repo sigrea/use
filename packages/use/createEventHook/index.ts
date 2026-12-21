@@ -1,14 +1,28 @@
 import { getCurrentScope, onDispose } from "@sigrea/core";
 
 import type {
+	EventHookArgs,
 	EventHookCallback,
 	EventHookOff,
 	EventHookOn,
 	EventHookReturn,
-	EventHookTrigger,
 } from "../types";
 
-export function createEventHook<T = unknown>(): EventHookReturn<T> {
+function reportHookError(error: unknown): void {
+	if (typeof globalThis.reportError === "function") {
+		globalThis.reportError(error);
+	} else {
+		console.error(error);
+	}
+}
+
+function reportRejections(results: unknown[]): void {
+	for (const result of results) {
+		Promise.resolve(result).catch(reportHookError);
+	}
+}
+
+function createListeners<T>() {
 	const registrations = new Map<EventHookCallback<T>, Set<() => void>>();
 
 	const off: EventHookOff<T> = (fn) => {
@@ -48,16 +62,37 @@ export function createEventHook<T = unknown>(): EventHookReturn<T> {
 		};
 	};
 
-	const trigger: EventHookTrigger<T> = (...args) => {
-		return Promise.all(
-			Array.from(registrations.keys()).map((fn) => fn(...args)),
-		);
+	const invoke = (...args: EventHookArgs<T>) => {
+		const results: unknown[] = [];
+		try {
+			for (const fn of Array.from(registrations.keys())) {
+				results.push(fn(...args));
+			}
+		} catch (error) {
+			// A synchronous throw leaves no returned promise to observe earlier listeners.
+			reportRejections(results);
+			throw error;
+		}
+		return results;
 	};
 
+	return { on, off, clear, invoke };
+}
+
+export function createEventHook<T = unknown>(): EventHookReturn<T> {
+	const { on, off, clear, invoke } = createListeners<T>();
 	return {
 		on,
 		off,
-		trigger,
+		trigger: (...args) => Promise.all(invoke(...args)),
 		clear,
+	};
+}
+
+export function createEventNotifier<T>() {
+	const { on, invoke } = createListeners<T>();
+	return {
+		on,
+		notify: (...args: EventHookArgs<T>) => reportRejections(invoke(...args)),
 	};
 }
