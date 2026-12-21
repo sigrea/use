@@ -6,7 +6,7 @@ import {
 	resolveTarget,
 	resolveValue,
 } from "../../shared";
-import { tryOnScopeDispose } from "../tryOnScopeDispose";
+import { bindAutoStart } from "../internal";
 import type {
 	MaybeTarget,
 	MaybeValue,
@@ -164,12 +164,28 @@ export function useWebSocket<
 	let explicitlyClosed = false;
 	let retried = 0;
 	let stopped = false;
+	let mount: symbol | undefined;
 
 	const currentWindow = () => resolveTarget(windowTarget);
 	const currentConstructor = () =>
 		hasWebSocketOption
 			? resolveValue(options.webSocket)
 			: currentWindow()?.WebSocket;
+	const readConnection = () => {
+		const nextUrl = resolveValue(url);
+		return {
+			constructor: currentConstructor(),
+			protocols: normalizeProtocols(resolveValue(protocols)),
+			url: nextUrl,
+			urlKey: nextUrl?.toString(),
+		};
+	};
+	type Connection = ReturnType<typeof readConnection>;
+	let socketConnection: Connection | undefined;
+	const sameConnection = (left: Connection, right: Connection) =>
+		left.constructor === right.constructor &&
+		left.urlKey === right.urlKey &&
+		protocolsKey(left.protocols) === protocolsKey(right.protocols);
 	const syncSupport = (
 		socketConstructor: WebSocketConstructorLike<TWebSocket> | null | undefined,
 	) => {
@@ -235,6 +251,7 @@ export function useWebSocket<
 		reason?: string,
 	) => {
 		const currentSocket = ws.value;
+		socketConnection = undefined;
 		if (currentSocket !== undefined) {
 			clearSocketCleanups(currentSocket);
 			closingSockets.delete(currentSocket);
@@ -248,13 +265,14 @@ export function useWebSocket<
 	};
 	const closeCurrentSocket = (code = DEFAULT_CLOSE_CODE, reason?: string) => {
 		const currentSocket = ws.value;
+		socketConnection = undefined;
 		if (currentSocket === undefined) {
 			status.value = "CLOSED";
 			return;
 		}
 
 		pauseHeartbeat();
-		closingSockets.add(currentSocket);
+		if (socketCleanups.has(currentSocket)) closingSockets.add(currentSocket);
 		ws.value = undefined;
 		status.value = "CLOSED";
 		closeSocket(currentSocket, code, reason);
@@ -282,31 +300,35 @@ export function useWebSocket<
 			}
 		}
 	};
-	const scheduleReconnect = () => {
+	const scheduleReconnect = (closedMount: symbol | undefined) => {
 		const reconnectOptions = resolveReconnectOptions(options.autoReconnect);
-		if (stopped || explicitlyClosed || reconnectOptions === undefined) {
-			return;
-		}
+		const canSchedule = () =>
+			closedMount !== undefined &&
+			mount === closedMount &&
+			!explicitlyClosed &&
+			ws.peek() === undefined;
+		if (reconnectOptions === undefined || !canSchedule()) return;
 
 		const { retries = -1, onFailed } = reconnectOptions;
 		const canRetry =
 			typeof retries === "function"
 				? retries(retried)
 				: retries < 0 || retried < retries;
+		if (!canSchedule()) return;
 		if (!canRetry) {
 			onFailed?.();
 			return;
 		}
 
-		retried += 1;
+		const nextRetry = retried + 1;
+		const delay = resolveDelay(reconnectOptions.delay, nextRetry);
+		if (!canSchedule()) return;
+		retried = nextRetry;
 		clearRetry();
-		retryTimer = setTimeout(
-			() => {
-				retryTimer = undefined;
-				connect();
-			},
-			resolveDelay(reconnectOptions.delay, retried),
-		);
+		retryTimer = setTimeout(() => {
+			retryTimer = undefined;
+			if (canSchedule()) connect();
+		}, delay);
 	};
 	const isHeartbeatResponse = (message: unknown): boolean => {
 		if (heartbeatOptions === undefined) {
@@ -322,23 +344,28 @@ export function useWebSocket<
 		return message === responseMessage;
 	};
 	const startPongTimeout = () => {
-		if (heartbeatOptions === undefined || pongTimer !== undefined) {
+		const socket = ws.peek();
+		const sendingMount = mount;
+		if (
+			sendingMount === undefined ||
+			socket === undefined ||
+			heartbeatOptions === undefined ||
+			pongTimer !== undefined
+		) {
 			return;
 		}
 
-		pongTimer = setTimeout(
-			() => {
-				pongTimer = undefined;
-				const socket = ws.value;
-				if (socket === undefined || stopped) {
-					return;
-				}
+		const timeout = resolveValue(heartbeatOptions.pongTimeout ?? 1000);
+		if (mount !== sendingMount || ws.peek() !== socket) return;
+		pongTimer = setTimeout(() => {
+			pongTimer = undefined;
+			if (mount !== sendingMount || ws.peek() !== socket) {
+				return;
+			}
 
-				explicitlyClosed = false;
-				closeSocket(socket);
-			},
-			resolveValue(heartbeatOptions.pongTimeout ?? 1000),
-		);
+			explicitlyClosed = false;
+			closeSocket(socket);
+		}, timeout);
 	};
 	const bindSocketEvents = (socket: TWebSocket) => {
 		socketCleanups.set(socket, [
@@ -354,6 +381,7 @@ export function useWebSocket<
 					error.value = null;
 					retried = 0;
 					options.onConnected?.(socket);
+					if (mount === undefined || ws.value !== socket) return;
 					heartbeatControls?.resume();
 					flushBuffer();
 				},
@@ -398,6 +426,7 @@ export function useWebSocket<
 				"close",
 				(event) => {
 					const isCurrentSocket = ws.value === socket;
+					const closedMount = mount;
 					const isClosingSocket = closingSockets.has(socket);
 					if (stopped || (!isCurrentSocket && !isClosingSocket)) {
 						return;
@@ -406,13 +435,14 @@ export function useWebSocket<
 					clearSocketCleanups(socket);
 					closingSockets.delete(socket);
 					if (isCurrentSocket) {
+						socketConnection = undefined;
 						pauseHeartbeat();
 						ws.value = undefined;
 						status.value = "CLOSED";
 					}
 					options.onDisconnected?.(socket, event as CloseEvent);
 					if (isCurrentSocket) {
-						scheduleReconnect();
+						scheduleReconnect(closedMount);
 					}
 				},
 				{ passive: true },
@@ -420,15 +450,21 @@ export function useWebSocket<
 		]);
 	};
 
-	function connect(): void {
-		if (stopped || explicitlyClosed) {
+	function connect(connection?: Connection): void {
+		const connectingMount = mount;
+		if (connectingMount === undefined || explicitlyClosed) {
 			return;
 		}
 
 		clearRetry();
-		const socketConstructor = currentConstructor();
-		const nextUrl = resolveValue(url);
+		const next = connection ?? readConnection();
+		const {
+			constructor: socketConstructor,
+			url: nextUrl,
+			protocols: nextProtocols,
+		} = next;
 		syncSupport(socketConstructor);
+		if (mount !== connectingMount || explicitlyClosed) return;
 		if (
 			nextUrl === null ||
 			nextUrl === undefined ||
@@ -439,9 +475,9 @@ export function useWebSocket<
 		}
 
 		clearCurrentSocket(true);
+		if (mount !== connectingMount || explicitlyClosed) return;
 
 		try {
-			const nextProtocols = normalizeProtocols(resolveValue(protocols));
 			const nextSocket =
 				nextProtocols === undefined
 					? new socketConstructor(nextUrl)
@@ -450,20 +486,27 @@ export function useWebSocket<
 			if (nextBinaryType !== undefined) {
 				nextSocket.binaryType = nextBinaryType;
 			}
+			if (mount !== connectingMount || explicitlyClosed) {
+				closeSocket(nextSocket);
+				return;
+			}
 
-			ws.value = nextSocket;
-			status.value = toStatus(nextSocket);
-			error.value = null;
 			bindSocketEvents(nextSocket);
+			socketConnection = next;
+			ws.value = nextSocket;
+			if (ws.value === nextSocket) status.value = toStatus(nextSocket);
+			if (ws.value === nextSocket) error.value = null;
 		} catch (caughtError) {
+			if (mount !== connectingMount) return;
 			error.value = caughtError;
+			socketConnection = undefined;
 			ws.value = undefined;
 			status.value = "CLOSED";
 		}
 	}
 
 	const open = () => {
-		if (stopped) {
+		if (mount === undefined) {
 			return;
 		}
 
@@ -479,6 +522,7 @@ export function useWebSocket<
 		closeCurrentSocket(code, reason);
 	};
 	const send = (nextData: UseWebSocketSendData, useBuffer = true): boolean => {
+		if (mount === undefined) return false;
 		const socket = ws.value;
 		if (!isSocketOpen(socket)) {
 			if (useBuffer) {
@@ -512,32 +556,52 @@ export function useWebSocket<
 					immediate: false,
 				}));
 		heartbeatControls = scheduler(() => {
-			send(resolveHeartbeatMessage(heartbeatOptions.message), false);
-			startPongTimeout();
+			if (send(resolveHeartbeatMessage(heartbeatOptions.message), false)) {
+				startPongTimeout();
+			}
 		});
 		heartbeatControls.pause();
 	}
 
 	let isInitialWatchRun = true;
-	const stopConnectionWatch = watch(
+	const deactivate = (closeSocketOnDeactivate: boolean) => {
+		if (mount === undefined) {
+			if (closeSocketOnDeactivate) clearCurrentSocket(true);
+			return;
+		}
+		mount = undefined;
+		isInitialWatchRun = true;
+		retried = 0;
+		clearRetry();
+		clearBuffer();
+		if (closeSocketOnDeactivate) clearCurrentSocket(true);
+		else pauseHeartbeat();
+		clearClosingSockets();
+		clearSocketCleanups();
+		if (!closeSocketOnDeactivate) status.value = "CLOSED";
+	};
+
+	bindAutoStart(
 		() => {
-			const nextProtocols = resolveValue(protocols);
-			return {
-				constructor: currentConstructor(),
-				protocolsKey: protocolsKey(nextProtocols),
-				url: resolveValue(url),
-			};
+			if (!stopped) mount = Symbol();
 		},
+		() => deactivate(autoClose),
+		true,
+	);
+
+	const stopConnectionWatch = watch(
+		readConnection,
 		(nextValue, previousValue) => {
+			const currentMount = mount;
+			if (currentMount === undefined) return;
 			const isInitial = isInitialWatchRun;
 			isInitialWatchRun = false;
 			syncSupport(nextValue.constructor);
 
+			if (mount !== currentMount) return;
 			if (
 				previousValue !== undefined &&
-				(nextValue.url !== previousValue.url ||
-					nextValue.constructor !== previousValue.constructor ||
-					nextValue.protocolsKey !== previousValue.protocolsKey)
+				!sameConnection(nextValue, previousValue)
 			) {
 				clearRetry();
 				clearBuffer();
@@ -552,6 +616,28 @@ export function useWebSocket<
 				clearCurrentSocket(true);
 				return;
 			}
+			const retained = isInitial ? ws.peek() : undefined;
+			if (retained !== undefined) {
+				const nativeStatus = toStatus(retained);
+				if (
+					nativeStatus !== "CLOSED" &&
+					socketConnection !== undefined &&
+					sameConnection(socketConnection, nextValue)
+				) {
+					bindSocketEvents(retained);
+					status.value = nativeStatus;
+					if (
+						nativeStatus === "OPEN" &&
+						mount === currentMount &&
+						ws.peek() === retained
+					) {
+						heartbeatControls?.resume();
+					}
+					return;
+				}
+				clearCurrentSocket(nativeStatus !== "CLOSED");
+				if (mount !== currentMount) return;
+			}
 
 			const shouldConnect = isInitial ? immediate : autoConnect;
 			if (!shouldConnect) {
@@ -564,7 +650,7 @@ export function useWebSocket<
 				return;
 			}
 
-			connect();
+			connect(nextValue);
 		},
 		{ immediate: true, flush: "sync" },
 	);
@@ -586,18 +672,8 @@ export function useWebSocket<
 		stopped = true;
 		stopConnectionWatch();
 		stopBeforeUnload();
-		explicitlyClosed = true;
-		clearRetry();
-		clearBuffer();
-		clearCurrentSocket(true);
-		clearClosingSockets();
-		clearSocketCleanups();
-		heartbeatControls?.pause();
+		deactivate(true);
 	};
-
-	if (autoClose) {
-		tryOnScopeDispose(stop);
-	}
 
 	return {
 		data: readonly(data),
